@@ -42,6 +42,8 @@ import {
   Wallet,
   X,
   AlertCircle,
+  TriangleAlert,
+  Table2,
   type LucideIcon,
   UserPlus,
 } from "lucide-react";
@@ -57,6 +59,7 @@ import {
   sum,
   type Attendance,
   type Demand,
+  type MessUnmatched,
   type Payment,
   type Preview,
   type Receipt,
@@ -85,14 +88,17 @@ import {
 import { TokensPage, MealPricesSettings, PublicTokenPage } from "./tokens";
 import { AdmissionChallan, MessChallan } from "./challan";
 import { admissionHeads, payKind, payKinds } from "../server/challan";
+import { studentFlags, type FlagField } from "../server/hostelId";
 import "./styles.css";
 import "./dark.css";
 
 type Page =
   | "Dashboard"
   | "Students"
+  | "Flagged students"
   | "Attendance"
   | "Fee demands"
+  | "Demand register"
   | "Payments"
   | "Receipts"
   | "Reports & audit"
@@ -106,8 +112,10 @@ type Page =
 const pageIcons: Record<Page, LucideIcon> = {
   Dashboard: LayoutDashboard,
   Students: Users,
+  "Flagged students": TriangleAlert,
   Attendance: ClipboardCheck,
   "Fee demands": FileText,
+  "Demand register": Table2,
   Payments: Wallet,
   Receipts: ReceiptText,
   "Reports & audit": FileCheck2,
@@ -122,8 +130,11 @@ const pageIcons: Record<Page, LucideIcon> = {
 const pageDescriptions: Record<Page, string> = {
   Dashboard: "A little clarity for everything that happens here.",
   Students: "Every student, every detail. All in one place.",
+  "Flagged students": "Students whose register details are missing or wrong.",
   Attendance: "Keep a clear record of who’s at the table.",
   "Fee demands": "Transparent billing. Every month accounted for.",
+  "Demand register":
+    "Demand, collection and balance for every student, month by month.",
   Payments: "Collect with confidence. Keep every rupee accounted for.",
   Receipts: "A reliable record of every payment received.",
   "Reports & audit": "The numbers you need. The history you can trust.",
@@ -566,9 +577,11 @@ function App() {
         : [
             "Dashboard",
             "Students",
+            ...(isAdmin ? ["Flagged students" as Page] : []),
             "Attendance",
             "Leave",
             "Fee demands",
+            ...(isAdmin ? ["Demand register" as Page] : []),
             "Payments",
             "Receipts",
             "Meal tokens",
@@ -578,6 +591,10 @@ function App() {
             ...(isAdmin ? ["Settings" as Page] : []),
             "My account",
           ];
+  const flaggedCount = isAdmin
+    ? data.students.filter((s) => Object.keys(studentFlags(s)).length).length +
+      (data.mess_unmatched?.length || 0)
+    : 0;
   const title =
     isStudent && page === "Students"
       ? "My profile"
@@ -642,6 +659,14 @@ function App() {
                   </span>
                   {item === "Students" && !isStudent && (
                     <span className="nav-count">{data.students.length}</span>
+                  )}
+                  {item === "Flagged students" && flaggedCount > 0 && (
+                    <span
+                      className="nav-count alert"
+                      title="Students with details to fix"
+                    >
+                      {flaggedCount}
+                    </span>
                   )}
                   {item === "Leave" && !!data.pending_leaves && (
                     <span
@@ -780,6 +805,16 @@ function App() {
               onAdd={() => setAddStudent(true)}
             />
           )}
+          {page === "Demand register" && (
+            <DemandRegister data={data} onProfile={setProfile} />
+          )}
+          {page === "Flagged students" && (
+            <FlaggedStudents
+              data={data}
+              onProfile={setProfile}
+              onSaved={saved}
+            />
+          )}
           {page === "Students" && (
             <Students
               data={data}
@@ -880,6 +915,7 @@ function App() {
               <div>
                 <h3>{profile.department}</h3>
                 <p>
+                  {profile.semester ? `Semester ${profile.semester} · ` : ""}
                   Year {profile.year} · Room {profile.room || "Not assigned"}
                 </p>
               </div>
@@ -1624,7 +1660,9 @@ function Students({
                 </td>
                 <td>
                   {s.department}
-                  <small>Year {s.year}</small>
+                  <small>
+                    {s.semester ? `Sem ${s.semester} · ` : ""}Year {s.year}
+                  </small>
                 </td>
                 <td>
                   <span className="room-tag">{s.room}</span>
@@ -1670,6 +1708,549 @@ function Students({
           –
           {Number(data.today.slice(0, 4)) +
             (Number(data.today.slice(5, 7)) >= 7 ? 1 : 0)}
+        </span>
+      </div>
+    </section>
+  );
+}
+// Students from the admission register whose details are missing or wrong.
+// The admin fixes only the flagged fields here; the rest stays as registered.
+const flagNames: Record<FlagField, string> = {
+  dob: "Date of birth",
+  class: "Class",
+  gender: "Gender",
+  phone: "Mobile",
+};
+function FlaggedStudents({
+  data,
+  onProfile,
+  onSaved,
+}: {
+  data: Workspace;
+  onProfile: (student: Student) => void;
+  onSaved: (message: string) => Promise<void>;
+}) {
+  const [filter, setFilter] = useState<FlagField | "">("");
+  const [fixing, setFixing] = useState<Student | null>(null);
+  const flagged = data.students
+    .map((s) => ({ s, flags: studentFlags(s) }))
+    .filter((f) => Object.keys(f.flags).length);
+  const count = (field: FlagField) =>
+    flagged.filter((f) => f.flags[field]).length;
+  const rows = flagged.filter((f) => !filter || f.flags[filter]);
+  return (
+    <section className="panel">
+      <div className="panel-heading">
+        <div>
+          <h2>
+            Students with details to fix{" "}
+            <span className="inline-count">{flagged.length}</span>
+          </h2>
+          <p>
+            These students have a Hostel ID, but something in the admission
+            register is missing or wrong. Students without a valid mobile cannot
+            get the SMS code to set up their password.
+          </p>
+        </div>
+      </div>
+      <div className="tabs flag-filters">
+        <button
+          className={filter === "" ? "active" : ""}
+          onClick={() => setFilter("")}
+        >
+          All · {flagged.length}
+        </button>
+        {(Object.keys(flagNames) as FlagField[]).map((field) => (
+          <button
+            key={field}
+            className={filter === field ? "active" : ""}
+            onClick={() => setFilter(field)}
+          >
+            {flagNames[field]} · {count(field)}
+          </button>
+        ))}
+      </div>
+      <div className="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Student</th>
+              <th>Class</th>
+              <th>What to fix</th>
+              <th />
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map(({ s, flags }, i) => (
+              <tr key={s.id}>
+                <td>
+                  <button className="student-cell" onClick={() => onProfile(s)}>
+                    <Avatar name={s.name} index={i} />
+                    <span>
+                      <strong>{s.name}</strong>
+                      <small>{s.code}</small>
+                    </span>
+                  </button>
+                </td>
+                <td>
+                  {s.department}
+                  {!!s.semester && <small>Sem {s.semester}</small>}
+                </td>
+                <td>
+                  <div className="flag-list">
+                    {Object.values(flags).map((text) => (
+                      <span key={text} className="badge amber">
+                        {text}
+                      </span>
+                    ))}
+                  </div>
+                </td>
+                <td>
+                  <Button variant="secondary" onClick={() => setFixing(s)}>
+                    Fix
+                  </Button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {rows.length === 0 && (
+        <Empty title="Nothing to fix">
+          Every student’s details from the admission register are complete.
+        </Empty>
+      )}
+      <div className="table-foot">
+        <span>
+          Showing {rows.length} of {flagged.length} flagged students. A
+          corrected sheet uploaded in Operations → Imports also fills in missing
+          details.
+        </span>
+      </div>
+      <MessToCheck data={data} onSaved={onSaved} />
+      {fixing && (
+        <FixStudent
+          student={fixing}
+          onClose={() => setFixing(null)}
+          onSaved={async () => {
+            setFixing(null);
+            await onSaved(`${fixing.name}’s details are corrected.`);
+          }}
+        />
+      )}
+    </section>
+  );
+}
+// Mess register rows whose name did not exactly match one student. The Admin
+// decides who each belongs to; the closest student is chosen to start with.
+function MessToCheck({
+  data,
+  onSaved,
+}: {
+  data: Workspace;
+  onSaved: (message: string) => Promise<void>;
+}) {
+  const rows = data.mess_unmatched || [];
+  const [chosen, setChosen] = useState<Record<number, string>>({});
+  const [busy, setBusy] = useState(0);
+  const [error, setError] = useState("");
+  const [month, setMonth] = useState("");
+  if (!rows.length) return null;
+  const months = [...new Set(rows.map((r) => r.period))].sort();
+  const shown = rows.filter((r) => !month || r.period === month);
+  const dept = (cls: string) =>
+    /^(?:R\s*)?(?:[IVX]+|\d)\s*([A-Z]+)/i.exec(cls.trim())?.[1].toUpperCase();
+  const assign = async (r: MessUnmatched) => {
+    const id = Number(chosen[r.id] ?? r.suggested_id ?? 0);
+    if (!id) return setError(`Choose the student for “${r.name}”.`);
+    setBusy(r.id);
+    setError("");
+    try {
+      await api(`/mess-unmatched/${r.id}/assign`, { student_id: id });
+      await onSaved(
+        `${monthName(r.period)} mess bill of ${money(r.amount)} added for ${data.students.find((s) => s.id === id)?.name}.`,
+      );
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusy(0);
+    }
+  };
+  return (
+    <>
+      <div className="panel-heading mess-check">
+        <div>
+          <h2>
+            Mess bills to check{" "}
+            <span className="inline-count">{rows.length}</span>
+          </h2>
+          <p>
+            These rows in the monthly mess registers did not exactly match one
+            student, so no demand was added for them. Choose the student and
+            press Add bill. The closest name is chosen to start with; check it.
+          </p>
+        </div>
+        <select
+          aria-label="Filter month"
+          value={month}
+          onChange={(e) => setMonth(e.target.value)}
+        >
+          <option value="">All months</option>
+          {months.map((m) => (
+            <option key={m} value={m}>
+              {monthName(m)}
+            </option>
+          ))}
+        </select>
+      </div>
+      {error && <p className="notice danger">{error}</p>}
+      <div className="table-scroll">
+        <table className="mess-check-table">
+          <thead>
+            <tr>
+              <th>Month</th>
+              <th>Name in the mess register</th>
+              <th>Bill</th>
+              <th>Why it is here</th>
+              <th>Student</th>
+              <th />
+            </tr>
+          </thead>
+          <tbody>
+            {shown.map((r) => {
+              const d = dept(r.class);
+              const options = data.students.filter(
+                (s) => !d || s.department === d || s.id === r.suggested_id,
+              );
+              return (
+                <tr key={r.id}>
+                  <td>{monthName(r.period, true)}</td>
+                  <td>
+                    <strong>{r.name}</strong>
+                    <small>{r.class}</small>
+                  </td>
+                  <td className="amount">
+                    {money(r.amount)}
+                    <small>
+                      {r.days} days × {money(r.rate)}
+                    </small>
+                  </td>
+                  <td>
+                    <span className="badge amber">{r.reason}</span>
+                  </td>
+                  <td>
+                    <select
+                      aria-label={`Student for ${r.name}`}
+                      value={chosen[r.id] ?? String(r.suggested_id ?? "")}
+                      onChange={(e) =>
+                        setChosen({ ...chosen, [r.id]: e.target.value })
+                      }
+                    >
+                      <option value="">Choose student…</option>
+                      {options.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name} · {s.department} Year {s.year} · {s.code}
+                        </option>
+                      ))}
+                    </select>
+                  </td>
+                  <td>
+                    <Button
+                      variant="secondary"
+                      disabled={busy === r.id}
+                      onClick={() => void assign(r)}
+                    >
+                      {busy === r.id ? "Adding…" : "Add bill"}
+                    </Button>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </>
+  );
+}
+function FixStudent({
+  student,
+  onClose,
+  onSaved,
+}: {
+  student: Student;
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}) {
+  const flags = studentFlags(student);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const submit = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      await api(
+        `/students/${student.id}/fix`,
+        Object.fromEntries(new FormData(e.currentTarget)),
+      );
+      await onSaved();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal
+      title={`Fix ${student.name}`}
+      subtitle={`${student.code} · only the flagged details can be changed. The Hostel ID stays the same.`}
+      onClose={onClose}
+    >
+      <form className="modal-body" onSubmit={submit}>
+        {error && <p className="notice danger">{error}</p>}
+        <div className="form-grid">
+          {flags.dob && (
+            <label className="field">
+              <span>Date of birth</span>
+              <input name="dob" type="date" max={student.joined} />
+              <small>{flags.dob}</small>
+            </label>
+          )}
+          {flags.class && (
+            <label className="field">
+              <span>Class</span>
+              <input name="class" placeholder="1 EC, or BE" />
+              <small>{flags.class}</small>
+            </label>
+          )}
+          {flags.gender && (
+            <label className="field">
+              <span>Gender</span>
+              <select name="gender" defaultValue="">
+                <option value="">Choose…</option>
+                <option>Female</option>
+                <option>Male</option>
+              </select>
+              <small>{flags.gender}</small>
+            </label>
+          )}
+          {flags.phone && (
+            <label className="field">
+              <span>Mobile number</span>
+              <input
+                name="phone"
+                inputMode="numeric"
+                placeholder="10-digit mobile"
+                defaultValue={student.phone}
+              />
+              <small>{flags.phone}</small>
+            </label>
+          )}
+        </div>
+        <div className="modal-actions">
+          <Button type="button" variant="secondary" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button type="submit" disabled={busy}>
+            {busy ? "Saving…" : "Save corrections"}
+          </Button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+// Demand, collection and balance (DCB) for every student, month by month,
+// with each student's current totals. Collection comes from recorded payments.
+function DemandRegister({
+  data,
+  onProfile,
+}: {
+  data: Workspace;
+  onProfile: (student: Student) => void;
+}) {
+  const [kind, setKind] = useState<"Mess" | "Admission">("Mess");
+  const [search, setSearch] = useState("");
+  const [owing, setOwing] = useState(false);
+  const demands = data.demands.filter((d) =>
+    kind === "Mess" ? d.category === "Mess" : d.category !== "Mess",
+  );
+  const periods = [...new Set(demands.map((d) => d.period))].sort();
+  const cells = new Map<string, { d: number; c: number; b: number }>();
+  const add = (key: string, x: Demand) => {
+    const cell = cells.get(key) || { d: 0, c: 0, b: 0 };
+    cell.d += x.amount;
+    cell.c += x.collected;
+    cell.b += x.balance;
+    cells.set(key, cell);
+  };
+  for (const x of demands) {
+    add(`${x.student_id}|${x.period}`, x);
+    add(`${x.student_id}|total`, x);
+    add(`all|${x.period}`, x);
+    add("all|total", x);
+  }
+  const zero = { d: 0, c: 0, b: 0 };
+  const cell = (key: string) => cells.get(key) || zero;
+  const students = data.students.filter(
+    (s) =>
+      cells.has(`${s.id}|total`) &&
+      (!owing || cell(`${s.id}|total`).b > 0) &&
+      [s.name, s.code, s.room].some((v) =>
+        v.toLowerCase().includes(search.toLowerCase()),
+      ),
+  );
+  const show = ({ d, c, b }: { d: number; c: number; b: number }) =>
+    d ? (
+      <>
+        <strong>{money(d)}</strong>
+        <small>Paid {money(c)}</small>
+        <small className={b > 0 ? "due" : ""}>Due {money(b)}</small>
+      </>
+    ) : (
+      <small>—</small>
+    );
+  const total = cell("all|total");
+  return (
+    <section className="panel">
+      <div className="panel-heading">
+        <div>
+          <h2>
+            Demand, collection and balance{" "}
+            <span className="inline-count">{students.length}</span>
+          </h2>
+          <p>
+            Each student’s{" "}
+            {kind === "Mess" ? "monthly mess bills" : "admission fees"}, what
+            was paid and what is still due.
+          </p>
+        </div>
+        <Button
+          variant="secondary"
+          icon={ArrowDownToLine}
+          onClick={() =>
+            downloadCsv(
+              `jss-pda-${kind.toLowerCase()}-dcb.csv`,
+              [
+                "Hostel ID",
+                "Name",
+                "Class",
+                ...periods.flatMap((p) => [
+                  `${monthName(p)} demand`,
+                  `${monthName(p)} collection`,
+                  `${monthName(p)} balance`,
+                ]),
+                "Total demand",
+                "Total collection",
+                "Balance now",
+              ],
+              students.map((s) => [
+                s.code,
+                s.name,
+                s.department,
+                ...[...periods, "total"].flatMap((p) => {
+                  const x = cell(`${s.id}|${p}`);
+                  return [x.d / 100, x.c / 100, x.b / 100];
+                }),
+              ]),
+            )
+          }
+        >
+          Export CSV
+        </Button>
+      </div>
+      <div className="stat-row dcb-totals">
+        <div>
+          <small>Demand</small>
+          <strong>{money(total.d)}</strong>
+        </div>
+        <div>
+          <small>Collection</small>
+          <strong>{money(total.c)}</strong>
+        </div>
+        <div>
+          <small>Balance</small>
+          <strong>{money(total.b)}</strong>
+        </div>
+      </div>
+      <div className="table-toolbar">
+        <div className="tabs">
+          {(["Mess", "Admission"] as const).map((k) => (
+            <button
+              key={k}
+              className={kind === k ? "active" : ""}
+              onClick={() => setKind(k)}
+            >
+              {k}
+            </button>
+          ))}
+        </div>
+        <SearchBox
+          value={search}
+          onChange={setSearch}
+          placeholder="Search name, Hostel ID or room…"
+        />
+        <label className="confirm-check">
+          <input
+            type="checkbox"
+            checked={owing}
+            onChange={(e) => setOwing(e.target.checked)}
+          />
+          Only students with a balance
+        </label>
+      </div>
+      <div className="table-scroll">
+        <table className="dcb-table">
+          <thead>
+            <tr>
+              <th>Student</th>
+              {periods.map((p) => (
+                <th key={p}>{monthName(p)}</th>
+              ))}
+              <th>Now</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr className="dcb-sum">
+              <td>
+                <strong>All students</strong>
+              </td>
+              {periods.map((p) => (
+                <td key={p}>{show(cell(`all|${p}`))}</td>
+              ))}
+              <td>{show(total)}</td>
+            </tr>
+            {students.slice(0, 300).map((s, i) => (
+              <tr key={s.id}>
+                <td>
+                  <button className="student-cell" onClick={() => onProfile(s)}>
+                    <Avatar name={s.name} index={i} />
+                    <span>
+                      <strong>{s.name}</strong>
+                      <small>
+                        {s.code} · {s.department}
+                      </small>
+                    </span>
+                  </button>
+                </td>
+                {periods.map((p) => (
+                  <td key={p}>{show(cell(`${s.id}|${p}`))}</td>
+                ))}
+                <td>{show(cell(`${s.id}|total`))}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {students.length === 0 && (
+        <Empty title="No demands yet">
+          Demands appear here once they are generated.
+        </Empty>
+      )}
+      <div className="table-foot">
+        <span>
+          {students.length > 300
+            ? `Showing the first 300 of ${students.length} students. Search to find others, or export the full list.`
+            : `Showing ${students.length} students`}
         </span>
       </div>
     </section>

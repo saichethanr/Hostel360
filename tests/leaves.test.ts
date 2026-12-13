@@ -34,6 +34,9 @@ test(
       "20261125010000_meal_tokens",
       "20261128010000_holidays_concession",
       "20261129010000_admission_heads",
+      "20261130010000_hostel_ids",
+      "20261201010000_semesters",
+      "20261202010000_mess_unmatched",
     ])
       await owner.query(
         await readFile(

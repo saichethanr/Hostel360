@@ -391,6 +391,14 @@ export function createApp(
             ).count,
           }
         : {}),
+      // Mess register rows waiting for the Admin to choose the student.
+      ...(db.communities && user.role === "Admin"
+        ? {
+            mess_unmatched: await db.all(
+              "SELECT * FROM mess_unmatched ORDER BY period,name",
+            ),
+          }
+        : {}),
       // Declared holidays, for attendance and the leave calendar.
       ...(db.communities && !sponsor
         ? {
@@ -668,6 +676,54 @@ export function createApp(
       );
     });
     res.status(201).json({ ok: true });
+  });
+  // The Admin decides which student a flagged mess register row belongs to;
+  // it becomes that student's mess demand for the month.
+  app.post("/api/mess-unmatched/:id/assign", async (req, res) => {
+    admin(res);
+    ensure(integer(req.body.student_id), "Choose the student.");
+    await db.transaction(async () => {
+      const row = await db.get(
+        "SELECT * FROM mess_unmatched WHERE id=?",
+        Number(req.params.id),
+      );
+      ensure(row, "This row was already resolved.", 404);
+      const s = await db.get(
+        "SELECT id,code,name FROM students WHERE id=?",
+        req.body.student_id,
+      );
+      ensure(s, "Student not found.", 404);
+      ensure(
+        !(await db.get(
+          "SELECT id FROM demands WHERE student_id=? AND category='Mess' AND period=?",
+          s.id,
+          row.period,
+        )),
+        `${s.name} already has a mess bill for this month.`,
+        409,
+      );
+      if (row.amount > 0)
+        await db.run(
+          "INSERT INTO demands (student_id,category,period,description,amount,days,rate,finalized_by,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+          s.id,
+          "Mess",
+          row.period,
+          "Monthly mess charges",
+          row.amount,
+          row.days,
+          row.rate,
+          me(res).id,
+          now(),
+        );
+      await db.run("DELETE FROM mess_unmatched WHERE id=?", row.id);
+      await applyCredit();
+      await audit(
+        me(res),
+        "Mess bill row assigned",
+        `${row.period} · “${row.name}” → ${s.name} (${s.code}) · ${row.amount / 100} INR`,
+      );
+    });
+    res.json({ ok: true });
   });
   app.post("/api/payments", async (req, res) => {
     staff(res);

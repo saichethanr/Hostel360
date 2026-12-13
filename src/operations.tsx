@@ -2084,8 +2084,10 @@ function Accounts({
             <div>
               <h2>{selected.name}</h2>
               <p>
-                {selected.course} · Year {selected.year} · {selected.department}{" "}
-                · {selected.admission_type}
+                {selected.course} ·{" "}
+                {selected.semester ? `Semester ${selected.semester} · ` : ""}
+                Year {selected.year} · {selected.department} ·{" "}
+                {selected.admission_type}
               </p>
             </div>
             <button
@@ -2592,7 +2594,7 @@ function Imports({ onSaved }: { onSaved: (m: string) => Promise<void> }) {
               <p>
                 {preview.count} rows read · {preview.known.length} already
                 registered · {preview.errors.length} skipped ·{" "}
-                {preview.warnings.length} without a valid mobile number
+                {preview.warnings.length} with details to fix
               </p>
             </div>
           </div>
@@ -2610,9 +2612,9 @@ function Imports({ onSaved }: { onSaved: (m: string) => Promise<void> }) {
           {preview.warnings.length > 0 && (
             <>
               <h3 className="table-title">
-                No valid mobile number: these students are registered, but
-                cannot get the SMS code until the number is fixed in the sheet
-                and uploaded again
+                Details to fix: these students are registered and get a Hostel
+                ID, and appear on the Flagged students page until the details
+                are fixed there or in the sheet
               </h3>
               <Table
                 headers={["Row", "Issue"]}
@@ -2629,7 +2631,7 @@ function Imports({ onSaved }: { onSaved: (m: string) => Promise<void> }) {
                 r.name,
                 r.class,
                 r.gender,
-                r.dob,
+                r.dob || "—",
                 r.phone || "—",
               ])}
           />
@@ -2717,8 +2719,8 @@ function Imports({ onSaved }: { onSaved: (m: string) => Promise<void> }) {
                 Give each student their Hostel ID. They choose “Set up your
                 password” on the sign-in page, get an SMS code and create a
                 password.
-                {done.phones > 0 &&
-                  ` ${done.phones} earlier students got their missing mobile number.`}
+                {done.updated > 0 &&
+                  ` ${done.updated} earlier students got missing details filled in from this sheet.`}
               </p>
             </div>
             <button

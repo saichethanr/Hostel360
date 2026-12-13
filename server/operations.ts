@@ -6,7 +6,7 @@ import { archive, saveBackup } from "./backup.js";
 import { type Store, type Row } from "./store.js";
 import { blockLetter, parseBlocks, roomList } from "./rooms.js";
 import { admissionHeads, feeKey } from "./challan.js";
-import { hostelId, mobile, parseClass } from "./hostelId.js";
+import { hostelId, mobile, parseClass, studentFlags } from "./hostelId.js";
 import {
   ensure,
   today,
@@ -328,6 +328,64 @@ export function registerOperations(
     staff(res);
     const id = await db.transaction(() => addStudent(req.body, me(res)));
     res.status(201).json({ id });
+  });
+  // Fix a flagged student: only fields the Flagged students page lists as
+  // wrong can change, so approved details stay as they were. The Hostel ID
+  // stays the same.
+  app.post("/api/students/:id/fix", async (req, res) => {
+    admin(res);
+    const b = req.body;
+    await db.transaction(async () => {
+      const s = await db.get(
+        "SELECT * FROM students WHERE id=?",
+        Number(req.params.id),
+      );
+      ensure(s, "Student not found.", 404);
+      const flags = studentFlags(s as Parameters<typeof studentFlags>[0]),
+        set: Record<string, unknown> = {};
+      for (const key of ["dob", "class", "gender", "phone"] as const) {
+        const value = b[key];
+        if (value === undefined || value === "") continue;
+        ensure(flags[key], "Only flagged details can be corrected.", 409);
+        ensure(typeof value === "string", `Invalid ${key}.`);
+        if (key === "dob") {
+          ensure(
+            validDate(value) && value < today(),
+            "Enter the date of birth.",
+          );
+          set.dob = value;
+        } else if (key === "class") {
+          const cls = parseClass(value);
+          ensure(cls, "Class must look like 1 EC (Diploma) or BE.");
+          Object.assign(set, {
+            semester: cls!.semester,
+            year: cls!.year,
+            department: cls!.department,
+            course: cls!.course,
+          });
+        } else if (key === "gender") {
+          ensure(["Female", "Male"].includes(value), "Choose Female or Male.");
+          set.gender = value;
+        } else {
+          ensure(mobile(value), "Enter a 10-digit mobile number.");
+          set.phone = mobile(value);
+        }
+      }
+      ensure(Object.keys(set).length, "Enter at least one correction.");
+      await db.run(
+        `UPDATE students SET ${Object.keys(set)
+          .map((c) => `${c}=?`)
+          .join(",")} WHERE id=?`,
+        ...Object.values(set),
+        s.id,
+      );
+      await audit(
+        me(res),
+        "Flagged student corrected",
+        `${s.code} · ${JSON.stringify(set)}`,
+      );
+    });
+    res.json({ ok: true });
   });
   app.post("/api/students/:id/update", async (req, res) => {
     staff(res);
@@ -675,8 +733,10 @@ export function registerOperations(
           409,
         );
         await db.run(
-          "UPDATE students SET year=?,academic_year=?,admission_type='Existing' WHERE id=?",
+          // A promoted student moves up a year, which is two semesters.
+          "UPDATE students SET year=?,semester=?,academic_year=?,admission_type='Existing' WHERE id=?",
           failed.has(id) ? s.year : s.year + 1,
+          failed.has(id) || !s.semester ? s.semester : s.semester + 2,
           b.academic_year,
           id,
         );
@@ -891,23 +951,31 @@ export function registerOperations(
     return errors;
   }
   // The hostel admission register (Names, Class, Gender, Disability, Address,
-  // Religion & Caste, Date of Birth, Group, Phone). Rows that cannot be
-  // registered are listed as errors and skipped; a student already registered
-  // with the same name and date of birth is not added again.
+  // Religion & Caste, Date of Birth, Group, Phone). Every row with a name is
+  // registered: a missing date of birth, unclear class, missing gender or bad
+  // phone is noted as a warning, and the student appears on the admin's
+  // Flagged students page until it is fixed. A student already registered
+  // (same name and date of birth, or same name and class when the date is
+  // missing) is not added again.
   async function reviewStudents(rows: Row[]) {
     const errors: { row: string; error: string }[] = [],
       warnings: { row: string; error: string }[] = [],
       valid: Row[] = [],
       known: Row[] = [];
-    const person = (name: string, dob: string) =>
-      `${name.toUpperCase().replace(/[^A-Z]/g, "")}|${dob}`;
-    const registered = new Map(
-      (
-        await db.all(
-          "SELECT s.id,s.code,s.name,s.dob,s.phone,(SELECT COUNT(*) FROM users u WHERE u.student_id=s.id) AS accounts FROM students s WHERE s.dob<>''",
-        )
-      ).map((s) => [person(s.name, s.dob), s]),
-    );
+    const letters = (s: string) => s.toUpperCase().replace(/[^A-Z]/g, "");
+    const byDob = (name: string, dob: string) => `${letters(name)}|${dob}`;
+    const byClass = (name: string, idPart: string) =>
+      `${letters(name)}|class:${idPart}`;
+    const registered = new Map<string, Row>();
+    for (const s of await db.all(
+      "SELECT s.id,s.code,s.name,s.dob,s.phone,s.gender,s.semester,(SELECT COUNT(*) FROM users u WHERE u.student_id=s.id) AS accounts FROM students s",
+    )) {
+      if (s.dob) registered.set(byDob(s.name, s.dob), s);
+      // The class part of a Hostel ID sits between the 3 letters and the
+      // date: HSTAAN1EC000000 → 1EC.
+      const part = /^HST[A-Z]{3}(.*)\d{6}$/.exec(s.code)?.[1];
+      if (part) registered.set(byClass(s.name, part), s);
+    }
     const seen = new Set<string>();
     for (const r of rows) {
       const where = `${String(r.sheet || "Sheet").slice(0, 40)} row ${Number(r.row) || "?"}`;
@@ -917,49 +985,78 @@ export function registerOperations(
           .trim()
           .slice(0, max);
       const name = field("name", 120),
-        dob = field("dob", 10),
-        cls = parseClass(field("class", 20)),
-        gender = { F: "Female", M: "Male", FEMALE: "Female", MALE: "Male" }[
-          field("gender", 10).toUpperCase()
-        ];
-      const problem = !name
-        ? "Name is missing."
-        : !cls
-          ? "Class must look like 1 EC (Diploma) or BE."
-          : !gender
-            ? "Gender must be F or M."
-            : !validDate(dob) || dob >= today()
-              ? "Date of birth is missing or not a date."
-              : seen.has(person(name, dob))
-                ? "Same name and date of birth as an earlier row."
-                : "";
-      if (problem) {
-        errors.push({ row: where, error: problem });
+        rawClass = field("class", 20),
+        rawDob = field("dob", 10),
+        dob = validDate(rawDob) && rawDob < today() ? rawDob : "",
+        gender =
+          { F: "Female", M: "Male", FEMALE: "Female", MALE: "Male" }[
+            field("gender", 10).toUpperCase()
+          ] || "",
+        phone = field("phone", 20);
+      if (!name) {
+        errors.push({ row: where, error: "Name is missing." });
         continue;
       }
-      seen.add(person(name, dob));
-      const phone = field("phone", 20);
+      // An unclear class still gives an ID part: its letters and digits.
+      const cls = parseClass(rawClass) || {
+        semester: 0,
+        year: 1,
+        department: rawClass || "Unknown",
+        course: "",
+        idPart:
+          rawClass
+            .toUpperCase()
+            .replace(/[^A-Z0-9]/g, "")
+            .slice(0, 6) || "XX",
+      };
+      const key = dob ? byDob(name, dob) : byClass(name, cls.idPart);
+      if (seen.has(key)) {
+        errors.push({
+          row: where,
+          error: dob
+            ? "Same name and date of birth as an earlier row."
+            : "Same name and class as an earlier row, and no date of birth.",
+        });
+        continue;
+      }
+      seen.add(key);
+      const problems = [
+        !dob &&
+          (rawDob
+            ? `date of birth “${rawDob}” is not a date`
+            : "no date of birth"),
+        !cls.semester && `class “${rawClass || "blank"}” is unclear`,
+        !gender && "gender missing",
+        !mobile(phone) &&
+          (phone
+            ? `${phone} is not a valid mobile number`
+            : "no mobile number"),
+      ].filter(Boolean);
       const student = {
         where,
         name,
         dob,
         gender,
-        ...cls!,
-        class: field("class", 20),
+        ...cls,
+        class: rawClass,
         disability: field("disability", 40),
         address: field("address", 1000),
         religion_caste: field("religion_caste", 120),
         caste_group: field("group", 20),
         phone: mobile(phone) || phone,
       };
-      const already = registered.get(person(name, dob));
+      const already =
+        registered.get(key) ||
+        (dob ? registered.get(byClass(name, cls.idPart)) : undefined);
       if (already) known.push({ ...student, existing: already });
-      else valid.push(student);
-      if (!mobile(phone))
-        warnings.push({
-          row: where,
-          error: `${name}: ${phone ? `${phone} is not a valid mobile number` : "no mobile number"}. They cannot set up their account until the phone is fixed.`,
-        });
+      else {
+        valid.push(student);
+        if (problems.length)
+          warnings.push({
+            row: where,
+            error: `${name}: ${problems.join(", ")}.`,
+          });
+      }
     }
     return { errors, warnings, valid, known };
   }
@@ -1014,7 +1111,7 @@ export function registerOperations(
       const rows: Row[] = JSON.parse(batch.rows_json);
       let count = rows.length,
         created: Row[] = [],
-        phones = 0;
+        updated = 0;
       if (batch.kind === "students") {
         ensure(
           typeof b.academic_year === "string" &&
@@ -1044,6 +1141,7 @@ export function registerOperations(
             "name",
             "department",
             "year",
+            "semester",
             "room",
             "phone",
             "admission_type",
@@ -1064,6 +1162,7 @@ export function registerOperations(
             c.name,
             c.department,
             c.year,
+            c.semester,
             "",
             c.phone,
             c.year === 1 ? "Fresher" : "Existing",
@@ -1078,21 +1177,33 @@ export function registerOperations(
             c.caste_group,
           ]),
         );
-        // A corrected sheet fills in phones still missing for students who
-        // have not set up their account.
-        for (const k of review.known)
-          if (
-            !mobile(k.existing.phone) &&
-            mobile(k.phone) &&
-            !k.existing.accounts
-          ) {
-            await db.run(
-              "UPDATE students SET phone=? WHERE id=?",
-              k.phone,
-              k.existing.id,
-            );
-            phones++;
-          }
+        // A corrected sheet fills in details still missing: phones (until the
+        // student sets up their account), date of birth, gender and class.
+        // The Hostel ID never changes.
+        for (const k of review.known) {
+          const e = k.existing,
+            set: Record<string, unknown> = {};
+          if (!mobile(e.phone) && mobile(k.phone) && !e.accounts)
+            set.phone = k.phone;
+          if (!e.dob && k.dob) set.dob = k.dob;
+          if (!e.gender && k.gender) set.gender = k.gender;
+          if (!e.semester && k.semester)
+            Object.assign(set, {
+              semester: k.semester,
+              year: k.year,
+              department: k.department,
+              course: k.course,
+            });
+          if (!Object.keys(set).length) continue;
+          await db.run(
+            `UPDATE students SET ${Object.keys(set)
+              .map((c) => `${c}=?`)
+              .join(",")} WHERE id=?`,
+            ...Object.values(set),
+            e.id,
+          );
+          updated++;
+        }
         if (b.charge_fees === true)
           await chargeAdmission(
             created.map((c) => ({
@@ -1150,7 +1261,7 @@ export function registerOperations(
       );
       return {
         count,
-        phones,
+        updated,
         students: created.map((c) => ({
           name: c.name,
           class: c.class,

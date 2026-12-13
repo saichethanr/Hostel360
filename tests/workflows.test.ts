@@ -94,6 +94,10 @@ async function fixture(t: TestContext) {
         "utf8",
       ),
     );
+    // Student details from the admission register (later migrations).
+    await pool.query(
+      "ALTER TABLE hostel360.students ADD COLUMN gender TEXT NOT NULL DEFAULT '', ADD COLUMN disability TEXT NOT NULL DEFAULT '', ADD COLUMN religion_caste TEXT NOT NULL DEFAULT '', ADD COLUMN dob TEXT NOT NULL DEFAULT '', ADD COLUMN caste_group TEXT NOT NULL DEFAULT '', ADD COLUMN semester INTEGER NOT NULL DEFAULT 0",
+    );
     for (const table of ["students", "users", "demands"]) {
       for (const row of db.prepare(`SELECT * FROM ${table}`).all()) {
         const keys = Object.keys(row);

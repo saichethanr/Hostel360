@@ -50,6 +50,12 @@ export const addedColumns: Record<string, Record<string, string>> = {
     guardian_phone: "TEXT NOT NULL DEFAULT ''",
     exited: "TEXT",
     exit_reason: "TEXT NOT NULL DEFAULT ''",
+    gender: "TEXT NOT NULL DEFAULT ''",
+    disability: "TEXT NOT NULL DEFAULT ''",
+    religion_caste: "TEXT NOT NULL DEFAULT ''",
+    dob: "TEXT NOT NULL DEFAULT ''",
+    caste_group: "TEXT NOT NULL DEFAULT ''",
+    semester: "INTEGER NOT NULL DEFAULT 0",
   },
   users: {
     auth_id: "TEXT UNIQUE",

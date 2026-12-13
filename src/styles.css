@@ -4250,3 +4250,50 @@ button.community-choice:focus-visible {
 .holiday-row strong {
   margin-right: 8px;
 }
+.flag-filters {
+  margin: 0 24px 12px;
+  flex-wrap: wrap;
+}
+.flag-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.dcb-totals {
+  display: flex;
+  gap: 32px;
+  padding: 0 24px 16px;
+}
+.dcb-totals div {
+  display: grid;
+  gap: 2px;
+}
+.dcb-totals strong {
+  font-size: 20px;
+}
+.dcb-table td small {
+  display: block;
+  white-space: nowrap;
+}
+.dcb-table .due {
+  color: #b5533c;
+}
+.dcb-sum td {
+  background: #f6f8f2;
+}
+:root[data-theme="dark"] .dcb-sum td {
+  background: #ffffff0a;
+}
+.mess-check {
+  margin-top: 28px;
+  border-top: 1px solid #eef0ea;
+  padding-top: 24px;
+}
+.mess-check-table select {
+  width: 230px;
+  max-width: 230px;
+}
+.mess-check-table .badge {
+  white-space: normal;
+  line-height: 1.4;
+}

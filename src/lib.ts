@@ -19,10 +19,23 @@ export type Student = {
   exit_reason: string;
   // From the hostel admission register; empty for students added otherwise.
   gender: string;
+  semester: number;
   disability: string;
   religion_caste: string;
   dob: string;
   caste_group: string;
+};
+export type MessUnmatched = {
+  id: number;
+  period: string;
+  name: string;
+  class: string;
+  days: number;
+  rate: number;
+  amount: number;
+  reason: string;
+  suggested_id: number | null;
+  source: string;
 };
 export type Demand = {
   id: number;
@@ -111,6 +124,8 @@ export type Workspace = {
   pending_leaves?: number;
   // Days the Admin declared the mess closed.
   holidays?: { id: number; date: string; name: string }[];
+  // Admin only: mess register rows waiting for the Admin to pick the student.
+  mess_unmatched?: MessUnmatched[];
   // Meal tokens open right now (staff only).
   open_tokens?: number;
   user: {
