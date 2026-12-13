@@ -880,7 +880,7 @@ function App() {
               <div>
                 <h3>{profile.department}</h3>
                 <p>
-                  Year {profile.year} · Room {profile.room}
+                  Year {profile.year} · Room {profile.room || "Not assigned"}
                 </p>
               </div>
               <Badge>{profile.status}</Badge>
@@ -888,9 +888,25 @@ function App() {
             <div className="detail-grid">
               {[
                 ["Admission type", profile.admission_type],
-                ["Contact", profile.phone],
-                ["Parent", profile.guardian],
-                ["Parent phone", profile.guardian_phone || "Not recorded"],
+                ["Contact", profile.phone || "Not recorded"],
+                // Details from the hostel admission register, when uploaded.
+                ...(profile.dob
+                  ? [
+                      ["Course", profile.course],
+                      ["Gender", profile.gender],
+                      ["Date of birth", dateName(profile.dob)],
+                      ["Disability", profile.disability || "—"],
+                      ["Religion & caste", profile.religion_caste || "—"],
+                      ["Group", profile.caste_group || "—"],
+                      ["Address", profile.address || "—"],
+                    ]
+                  : [
+                      ["Parent", profile.guardian],
+                      [
+                        "Parent phone",
+                        profile.guardian_phone || "Not recorded",
+                      ],
+                    ]),
                 ["Joined", dateName(profile.joined)],
               ].map(([key, value]) => (
                 <div key={key}>

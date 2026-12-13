@@ -446,11 +446,133 @@ export function CommunityGate({ onLogin }: { onLogin: () => Promise<void> }) {
   // email the code went to. `reset` confirms the new password on Sign in.
   const [forgot, setForgot] = useState<"email" | string | null>(null);
   const [reset, setReset] = useState("");
+  // Hostel ID setup: students from the admission register prove their phone
+  // with an SMS code, then choose a password (also how they reset it).
+  const [hostel, setHostel] = useState<{
+    id?: string;
+    phone?: string;
+    token?: string;
+    name?: string;
+  } | null>(null);
   const switchMode = (next: string) => {
     setMode(next);
     setJoined(false);
     setReset("");
   };
+  if (hostel && !hostel.phone)
+    return (
+      <div className="setup-page community-page">
+        <div className="eyebrow">STUDENT ACCOUNT</div>
+        <h1>Set up with your Hostel ID.</h1>
+        <p>
+          Enter the Hostel ID the hostel office gave you. We’ll send a code by
+          SMS to the mobile number in your hostel record. Use this to set your
+          password the first time, or if you forget it.
+        </p>
+        <Form
+          title="Your Hostel ID"
+          fields={[field("hostel_id", "Hostel ID (starts with HST)")]}
+          submit="Send code by SMS"
+          onSubmit={async (v) => {
+            const id = String(v.hostel_id).trim().toUpperCase();
+            const r = await api<{ phone: string }>("/student-access/code", {
+              hostel_id: id,
+            });
+            setResent("");
+            setHostel({ id, phone: r.phone });
+          }}
+        >
+          <p className="notice">
+            <button
+              type="button"
+              className="text-button"
+              onClick={() => setHostel(null)}
+            >
+              Back to sign in
+            </button>
+          </p>
+        </Form>
+      </div>
+    );
+  if (hostel && !hostel.token)
+    return (
+      <div className="setup-page community-page">
+        <div className="eyebrow">STUDENT ACCOUNT · {hostel.id}</div>
+        <h1>Check your phone.</h1>
+        <p>
+          We sent a 6-digit code to <strong>{hostel.phone}</strong>. It expires
+          in 10 minutes.
+        </p>
+        <Form
+          title="Enter the code"
+          fields={[field("code", "Code from the SMS")]}
+          submit="Verify phone"
+          onSubmit={async (v) => {
+            const r = await api<{ token: string; name: string }>(
+              "/student-access/verify",
+              { hostel_id: hostel.id, code: String(v.code).trim() },
+            );
+            setHostel({ ...hostel, token: r.token, name: r.name });
+          }}
+        >
+          <p className="notice">
+            Didn’t get it?{" "}
+            <button
+              type="button"
+              className="text-button"
+              onClick={async () => {
+                setResent("");
+                try {
+                  await api("/student-access/code", { hostel_id: hostel.id });
+                  setResent("A new code has been sent.");
+                } catch (e) {
+                  setResent(errorText(e));
+                }
+              }}
+            >
+              Send a new code
+            </button>{" "}
+            or{" "}
+            <button
+              type="button"
+              className="text-button"
+              onClick={() => setHostel({})}
+            >
+              change the Hostel ID
+            </button>
+            .{resent && <strong> {resent}</strong>}
+          </p>
+        </Form>
+      </div>
+    );
+  if (hostel)
+    return (
+      <div className="setup-page community-page">
+        <div className="eyebrow">STUDENT ACCOUNT · {hostel.id}</div>
+        <h1>Phone verified. Choose your password.</h1>
+        <p>
+          Hello {hostel.name}. You’ll sign in with your Hostel ID and this
+          password.
+        </p>
+        <Form
+          title="Create your password"
+          fields={[field("password", "Password (12+ characters)", "password")]}
+          submit="Create password"
+          onSubmit={async (v) => {
+            await api("/student-access/password", {
+              hostel_id: hostel.id,
+              token: hostel.token,
+              password: v.password,
+            });
+            setHostel(null);
+            setMode("Sign in");
+            setReset(
+              `Password created. Sign in with your Hostel ID ${hostel.id} and your new password.`,
+            );
+          }}
+        />
+      </div>
+    );
   if (forgot === "email")
     return (
       <div className="setup-page community-page">
@@ -653,11 +775,13 @@ export function CommunityGate({ onLogin }: { onLogin: () => Promise<void> }) {
                 ? "Sponsors see students listed for support and pay fees with UPI or card. The Admin approves your account first."
                 : mode === "Register"
                   ? "Students send their hostel details now. The Admin assigns your room and approves you in one step."
-                  : "Use your own email and password."
+                  : "Students added by the hostel office sign in with their Hostel ID. Everyone else uses their email."
           }
           fields={[
             ...(mode === "Register" ? [field("name", "Your full name")] : []),
-            field("email", "Email", "email"),
+            mode === "Sign in"
+              ? field("email", "Email or Hostel ID", "text")
+              : field("email", "Email", "email"),
             field(
               "password",
               mode === "Sign in" ? "Password" : "Password (12+ characters)",
@@ -696,6 +820,19 @@ export function CommunityGate({ onLogin }: { onLogin: () => Promise<void> }) {
                 >
                   Forgot password?
                 </button>
+                <p className="notice hostel-id-setup">
+                  Student with a Hostel ID, signing in for the first time?{" "}
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={() => {
+                      setReset("");
+                      setHostel({});
+                    }}
+                  >
+                    Set up your password
+                  </button>
+                </p>
               </>
             ) : mode === "Register" && joinRole === "Student" ? (
               <fieldset className="join-details">
@@ -2189,32 +2326,43 @@ function Corrections({
   );
 }
 
+// The hostel admission register's columns, matched by heading.
+const registerColumns: [string, RegExp][] = [
+  ["name", /^names?$/],
+  ["class", /^class$/],
+  ["gender", /^gender$/],
+  ["disability", /^disability$/],
+  ["address", /^address$/],
+  ["religion_caste", /religion/],
+  ["dob", /date of birth|^dob$/],
+  ["group", /^group$/],
+  ["phone", /phone/],
+];
+const thisAcademicYear = () => {
+  const [y, m] = today().split("-").map(Number);
+  const start = m >= 6 ? y : y - 1;
+  return `${start}-${start + 1}`;
+};
 function Imports({ onSaved }: { onSaved: (m: string) => Promise<void> }) {
   const [kind, setKind] = useState("students"),
     [preview, setPreview] = useState<Row | null>(null),
+    [done, setDone] = useState<Row | null>(null),
+    [year, setYear] = useState(thisAcademicYear),
+    [fees, setFees] = useState(false),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false);
-  const studentHeaders = [
-      "name",
-      "roll",
-      "department",
-      "year",
-      "room",
-      "phone",
-      "guardian",
-      "admission_type",
-      "joined",
-      "course",
-      "academic_year",
-      "address",
-      "guardian_phone",
-    ],
-    balanceHeaders = ["roll", "category", "period", "amount", "description"];
-  const template = async () => {
+  const balanceHeaders = [
+    "roll",
+    "category",
+    "period",
+    "amount",
+    "description",
+  ];
+  const download = async (name: string, rows: unknown[][]) => {
     const Excel = (await import("exceljs")).default;
     const book = new Excel.Workbook();
-    const s = book.addWorksheet("Import");
-    s.addRow(kind === "students" ? studentHeaders : balanceHeaders);
+    const s = book.addWorksheet("Sheet1");
+    rows.forEach((r) => s.addRow(r));
     s.getRow(1).font = { bold: true };
     const buffer = await book.xlsx.writeBuffer();
     const url = URL.createObjectURL(
@@ -2224,53 +2372,109 @@ function Imports({ onSaved }: { onSaved: (m: string) => Promise<void> }) {
     );
     const a = document.createElement("a");
     a.href = url;
-    a.download = `jss-pda-${kind}-template.xlsx`;
+    a.download = name;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+  // Every sheet with the register headings (Names, Class, …) is read; the
+  // rows below the headings are students.
+  const readRegister = (book: import("exceljs").Workbook) => {
+    const rows: Row[] = [];
+    for (const sheet of book.worksheets) {
+      let header = 0;
+      const at: Record<string, number> = {};
+      for (let n = 1; n <= Math.min(sheet.rowCount, 20) && !header; n++) {
+        const cells = (sheet.getRow(n).values as unknown[]).map((v) =>
+          String(v ?? "")
+            .trim()
+            .toLowerCase(),
+        );
+        if (cells.some((c) => /^names?$/.test(c)) && cells.includes("class")) {
+          header = n;
+          for (const [key, pattern] of registerColumns) {
+            const i = cells.findIndex((c) => pattern.test(c));
+            if (i > 0) at[key] = i;
+          }
+        }
+      }
+      if (!header) continue;
+      sheet.eachRow((row, n) => {
+        if (n <= header) return;
+        const value: Row = { sheet: sheet.name, row: n };
+        for (const [key] of registerColumns) {
+          if (!at[key]) continue;
+          const cell = row.getCell(at[key]);
+          const raw =
+            cell.value &&
+            typeof cell.value === "object" &&
+            "result" in cell.value
+              ? cell.value.result
+              : cell.value;
+          value[key] =
+            raw instanceof Date
+              ? raw.toISOString().slice(0, 10)
+              : raw == null
+                ? ""
+                : typeof raw === "object"
+                  ? cell.text
+                  : String(raw).trim();
+        }
+        // Dates typed as text: 08/05/2007 is 8 May 2007.
+        const d = /^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})$/.exec(value.dob || "");
+        if (d)
+          value.dob = `${d[3]}-${d[2].padStart(2, "0")}-${d[1].padStart(2, "0")}`;
+        if (String(value.name || "").trim()) rows.push(value);
+      });
+    }
+    if (!rows.length)
+      throw Error(
+        "No student rows found. The sheet needs a heading row with Names, Class, Gender, Disability, Address, Religion & Caste, Date of Birth, Group and Phone.",
+      );
+    return rows;
   };
   const load = async (file: File) => {
     setBusy(true);
     setError("");
     setPreview(null);
+    setDone(null);
     try {
-      if (file.size > 2_000_000)
-        throw Error("Choose a workbook smaller than 2 MB.");
+      if (file.size > 5_000_000)
+        throw Error("Choose a workbook smaller than 5 MB.");
       const Excel = (await import("exceljs")).default;
       const book = new Excel.Workbook();
       await book.xlsx.load(await file.arrayBuffer());
-      const sheet = book.worksheets[0];
-      if (!sheet || sheet.rowCount > 5001)
-        throw Error("Use the first sheet with at most 5,000 data rows.");
-      const headers = (sheet.getRow(1).values as unknown[])
-        .slice(1)
-        .map((v) => String(v).trim());
-      const required =
-        kind === "students" ? studentHeaders.slice(0, 9) : balanceHeaders;
-      for (const key of required)
-        if (!headers.includes(key))
-          throw Error(`Missing column: ${key}. Download the template.`);
-      const rows: Row[] = [];
-      sheet.eachRow((row, n) => {
-        if (n === 1) return;
-        const value: Row = {};
-        for (let i = 0; i < headers.length; i++) {
-          const cell = row.getCell(i + 1);
-          if (cell.type === Excel.ValueType.Formula)
-            throw Error(`Row ${n}: formulas are not accepted.`);
-          const raw = cell.value;
-          value[headers[i]] =
-            raw instanceof Date
-              ? raw.toISOString().slice(0, 10)
-              : ["year", "amount"].includes(headers[i])
+      let rows: Row[] = [];
+      if (kind === "students") rows = readRegister(book);
+      else {
+        const sheet = book.worksheets[0];
+        if (!sheet || sheet.rowCount > 5001)
+          throw Error("Use the first sheet with at most 5,000 data rows.");
+        const headers = (sheet.getRow(1).values as unknown[])
+          .slice(1)
+          .map((v) => String(v).trim());
+        for (const key of balanceHeaders)
+          if (!headers.includes(key))
+            throw Error(`Missing column: ${key}. Download the template.`);
+        sheet.eachRow((row, n) => {
+          if (n === 1) return;
+          const value: Row = {};
+          for (let i = 0; i < headers.length; i++) {
+            const cell = row.getCell(i + 1);
+            if (cell.type === Excel.ValueType.Formula)
+              throw Error(`Row ${n}: formulas are not accepted.`);
+            const raw = cell.value;
+            value[headers[i]] =
+              headers[i] === "amount"
                 ? Number(raw)
                 : raw === null
                   ? ""
                   : typeof raw === "object"
                     ? cell.text
                     : String(raw);
-        }
-        rows.push(value);
-      });
+          }
+          rows.push(value);
+        });
+      }
       setPreview(await api("/imports/preview", { kind, rows }));
     } catch (e) {
       setError(errorText(e));
@@ -2278,15 +2482,42 @@ function Imports({ onSaved }: { onSaved: (m: string) => Promise<void> }) {
       setBusy(false);
     }
   };
+  const commit = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      const r = await api<Row>(`/imports/${preview!.id}/commit`, {
+        academic_year: year,
+        charge_fees: fees,
+      });
+      setPreview(null);
+      if (kind === "students") setDone(r);
+      await onSaved(
+        kind === "students"
+          ? `${r.count} students registered with Hostel IDs.`
+          : `${r.count} rows imported successfully.`,
+      );
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const students = kind === "students";
   return (
     <>
       <section className="panel">
         <div className="panel-heading">
           <div>
-            <h2>Bring your records with you</h2>
+            <h2>
+              {students
+                ? "Register students from the admission list"
+                : "Bring your records with you"}
+            </h2>
             <p>
-              Excel → validation → review → one atomic import. Nothing is
-              silently skipped.
+              {students
+                ? "Upload the hostel admission register as it is. Each new student gets a Hostel ID, which they use with an SMS code to set their password."
+                : "Excel → validation → review → one atomic import. Nothing is silently skipped."}
             </p>
           </div>
         </div>
@@ -2298,24 +2529,39 @@ function Imports({ onSaved }: { onSaved: (m: string) => Promise<void> }) {
               onChange={(e) => {
                 setKind(e.target.value);
                 setPreview(null);
+                setDone(null);
               }}
             >
-              <option value="students">Student register</option>
+              <option value="students">Student admission register</option>
               <option value="balances">Historical opening balances</option>
             </select>
           </label>
-          <p className="notice">
-            Use YYYY-MM-DD dates and YYYY-MM billing periods. Opening-balance
-            amounts are in paise (₹1 = 100). Preserve phone and roll numbers as
-            text. Imports create unpaid demands, not historical receipts.
-          </p>
+          {students ? (
+            <p className="notice">
+              Every sheet with the headings Names, Class, Gender, Disability,
+              Address, Religion &amp; Caste, Date of Birth, Group and Phone is
+              read, such as Girls and Boys. Class is like 1 EC for Diploma (year
+              and branch) or BE. Date of birth is needed for the Hostel ID.
+            </p>
+          ) : (
+            <p className="notice">
+              Use YYYY-MM billing periods. Amounts are in paise (₹1 = 100).
+              Imports create unpaid demands, not historical receipts.
+            </p>
+          )}
           <div className="heading-actions">
-            <button
-              className="button secondary"
-              onClick={() => void template()}
-            >
-              Download Excel template
-            </button>
+            {!students && (
+              <button
+                className="button secondary"
+                onClick={() =>
+                  void download("jss-pda-balances-template.xlsx", [
+                    balanceHeaders,
+                  ])
+                }
+              >
+                Download Excel template
+              </button>
+            )}
             <label className="button">
               {busy ? "Reading workbook…" : "Choose .xlsx workbook"}
               <input
@@ -2338,7 +2584,88 @@ function Imports({ onSaved }: { onSaved: (m: string) => Promise<void> }) {
           )}
         </div>
       </section>
-      {preview && (
+      {preview && students && (
+        <section className="panel">
+          <div className="panel-heading">
+            <div>
+              <h2>{preview.students.length} new students ready to register</h2>
+              <p>
+                {preview.count} rows read · {preview.known.length} already
+                registered · {preview.errors.length} skipped ·{" "}
+                {preview.warnings.length} without a valid mobile number
+              </p>
+            </div>
+          </div>
+          {preview.errors.length > 0 && (
+            <>
+              <h3 className="table-title">
+                Skipped rows: fix them in the sheet and upload it again
+              </h3>
+              <Table
+                headers={["Row", "Problem"]}
+                rows={preview.errors.map((r: Row) => [r.row, r.error])}
+              />
+            </>
+          )}
+          {preview.warnings.length > 0 && (
+            <>
+              <h3 className="table-title">
+                No valid mobile number: these students are registered, but
+                cannot get the SMS code until the number is fixed in the sheet
+                and uploaded again
+              </h3>
+              <Table
+                headers={["Row", "Issue"]}
+                rows={preview.warnings.map((r: Row) => [r.row, r.error])}
+              />
+            </>
+          )}
+          <h3 className="table-title">New students (first 100)</h3>
+          <Table
+            headers={["Name", "Class", "Gender", "Date of birth", "Mobile"]}
+            rows={preview.students
+              .slice(0, 100)
+              .map((r: Row) => [
+                r.name,
+                r.class,
+                r.gender,
+                r.dob,
+                r.phone || "—",
+              ])}
+          />
+          <div className="settings-form">
+            <div className="form-grid">
+              <label className="field">
+                <span>Academic year</span>
+                <input
+                  value={year}
+                  pattern="20[0-9]{2}-20[0-9]{2}"
+                  onChange={(e) => setYear(e.target.value)}
+                />
+              </label>
+            </div>
+            <label className="confirm-check">
+              <input
+                type="checkbox"
+                checked={fees}
+                onChange={(e) => setFees(e.target.checked)}
+              />
+              Add {year} admission fees to their dues (Fresher fees for Year 1,
+              Existing student fees for others)
+            </label>
+            <button
+              className="button"
+              disabled={busy || preview.students.length === 0}
+              onClick={() => void commit()}
+            >
+              {busy
+                ? "Registering…"
+                : `Register ${preview.students.length} students`}
+            </button>
+          </div>
+        </section>
+      )}
+      {preview && !students && (
         <section className="panel">
           <div className="panel-heading">
             <div>
@@ -2359,47 +2686,69 @@ function Imports({ onSaved }: { onSaved: (m: string) => Promise<void> }) {
             />
           ) : (
             <Table
-              headers={
-                kind === "students"
-                  ? ["Name", "Roll", "Room"]
-                  : ["Roll", "Category", "Period", "Amount"]
-              }
+              headers={["Roll", "Category", "Period", "Amount"]}
               rows={preview.rows
                 .slice(0, 100)
-                .map((r: Row) =>
-                  kind === "students"
-                    ? [r.name, r.roll, r.room]
-                    : [r.roll, r.category, r.period, money(r.amount)],
-                )}
+                .map((r: Row) => [
+                  r.roll,
+                  r.category,
+                  r.period,
+                  money(r.amount),
+                ])}
             />
           )}
           <div className="settings-form">
-            <p>
-              Preview shows up to 100 rows. The entire batch is validated again
-              at commit.
-            </p>
             <button
               className="button"
               disabled={busy || preview.errors.length > 0}
-              onClick={async () => {
-                setBusy(true);
-                try {
-                  const r = await api<{ count: number }>(
-                    `/imports/${preview.id}/commit`,
-                    {},
-                  );
-                  setPreview(null);
-                  await onSaved(`${r.count} rows imported successfully.`);
-                } catch (e) {
-                  setError(errorText(e));
-                } finally {
-                  setBusy(false);
-                }
-              }}
+              onClick={() => void commit()}
             >
               Confirm import
             </button>
           </div>
+        </section>
+      )}
+      {done && (
+        <section className="panel">
+          <div className="panel-heading">
+            <div>
+              <h2>{done.count} students registered</h2>
+              <p>
+                Give each student their Hostel ID. They choose “Set up your
+                password” on the sign-in page, get an SMS code and create a
+                password.
+                {done.phones > 0 &&
+                  ` ${done.phones} earlier students got their missing mobile number.`}
+              </p>
+            </div>
+            <button
+              className="button"
+              onClick={() =>
+                void download("jss-pda-hostel-ids.xlsx", [
+                  ["Name", "Class", "Hostel ID", "Mobile"],
+                  ...done.students.map((s: Row) => [
+                    s.name,
+                    s.class,
+                    s.code,
+                    s.phone,
+                  ]),
+                ])
+              }
+            >
+              Download Hostel IDs
+            </button>
+          </div>
+          <Table
+            headers={["Name", "Class", "Hostel ID", "Mobile"]}
+            rows={done.students
+              .slice(0, 200)
+              .map((s: Row) => [
+                s.name,
+                s.class,
+                <strong>{s.code}</strong>,
+                s.phone || "—",
+              ])}
+          />
         </section>
       )}
     </>

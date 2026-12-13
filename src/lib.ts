@@ -17,6 +17,12 @@ export type Student = {
   guardian_phone: string;
   exited: string | null;
   exit_reason: string;
+  // From the hostel admission register; empty for students added otherwise.
+  gender: string;
+  disability: string;
+  religion_caste: string;
+  dob: string;
+  caste_group: string;
 };
 export type Demand = {
   id: number;

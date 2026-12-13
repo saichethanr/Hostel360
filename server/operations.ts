@@ -6,6 +6,7 @@ import { archive, saveBackup } from "./backup.js";
 import { type Store, type Row } from "./store.js";
 import { blockLetter, parseBlocks, roomList } from "./rooms.js";
 import { admissionHeads, feeKey } from "./challan.js";
+import { hostelId, mobile, parseClass } from "./hostelId.js";
 import {
   ensure,
   today,
@@ -190,17 +191,19 @@ export function registerOperations(
   app: Express,
   { db, audit, demands, payments, settings, applyCredit }: Services,
 ) {
-  // Adds one due per admission fee line; returns the total charged.
+  // Adds one due per admission fee line for each student (type Fresher or
+  // Existing); returns the total charged.
   async function chargeAdmission(
-    studentId: number,
-    type: string,
+    students: { id: number; type: string }[],
     academicYear: string,
     actor: { id: number },
   ) {
     const fees = await settings();
-    const rows = feeLines(type)
-      .map((l) => ({ ...l, amount: Number(fees[l.key]) }))
-      .filter((l) => l.amount > 0);
+    const rows = students.flatMap(({ id, type }) =>
+      feeLines(type)
+        .map((l) => ({ ...l, studentId: id, amount: Number(fees[l.key]) }))
+        .filter((l) => l.amount > 0),
+    );
     if (rows.length)
       await db.insertRows(
         "demands",
@@ -214,7 +217,7 @@ export function registerOperations(
           "created_at",
         ],
         rows.map((r) => [
-          studentId,
+          r.studentId,
           r.category,
           // Admission is billed per academic year; only Mess is monthly.
           academicYear,
@@ -480,7 +483,11 @@ export function registerOperations(
         ensure(text(b.reason, 500), "Give a reason for rejection.");
       // Approval puts the admission fees for this student type in their dues.
       if (sid)
-        await chargeAdmission(sid, a.admission_type, a.academic_year, me(res));
+        await chargeAdmission(
+          [{ id: sid, type: a.admission_type }],
+          a.academic_year,
+          me(res),
+        );
       if (sid && a.user_id)
         await db.run(
           "UPDATE users SET student_id=? WHERE id=?",
@@ -674,8 +681,7 @@ export function registerOperations(
           id,
         );
         total += await chargeAdmission(
-          id,
-          "Existing",
+          [{ id, type: "Existing" }],
           b.academic_year,
           me(res),
         );
@@ -829,65 +835,52 @@ export function registerOperations(
     res.json({ url: r.data.signedUrl });
   });
 
-  async function validateImport(kind: string, rows: Row[]) {
-    const errors: { row: number; error: string }[] = [],
+  // Opening balances: every row must name a registered student's roll.
+  async function validateBalances(rows: Row[]) {
+    const errors: { row: number | string; error: string }[] = [],
       seen = new Set<string>();
     const students = await db.all("SELECT id,roll FROM students");
-    const rolls = new Set(students.map((s) => s.roll.toLowerCase()));
-    const existing =
-      kind === "balances"
-        ? new Set(
-            (
-              await db.all(
-                "SELECT s.roll,d.category,d.period,d.description FROM demands d JOIN students s ON s.id=d.student_id WHERE d.description LIKE 'Opening balance · %'",
-              )
-            ).map((d) =>
-              JSON.stringify([d.roll, d.category, d.period, d.description]),
-            ),
-          )
-        : new Set();
+    const existing = new Set(
+      (
+        await db.all(
+          "SELECT s.roll,d.category,d.period,d.description FROM demands d JOIN students s ON s.id=d.student_id WHERE d.description LIKE 'Opening balance · %'",
+        )
+      ).map((d) =>
+        JSON.stringify([d.roll, d.category, d.period, d.description]),
+      ),
+    );
     for (const [index, r] of rows.entries()) {
       try {
-        if (kind === "students") {
-          studentInput(r);
-          const key = r.roll.trim().toLowerCase();
-          ensure(
-            !seen.has(key) && !rolls.has(key),
-            "Duplicate college roll number.",
-          );
-          seen.add(key);
-        } else {
-          ensure(
-            text(r.roll) && students.some((s) => s.roll === r.roll),
-            "College roll does not match a registered student.",
-          );
-          ensure(
-            categories.includes(r.category) &&
-              validMonth(r.period) &&
-              integer(r.amount) &&
-              text(r.description),
-            "Category, period (YYYY-MM), positive amount in paise and description are required.",
-          );
-          const key = JSON.stringify([
-            r.roll,
-            r.category,
-            r.period,
-            r.description,
-          ]);
-          ensure(!seen.has(key), "Duplicate opening balance row.");
-          seen.add(key);
-          ensure(
-            !existing.has(
-              JSON.stringify([
-                r.roll,
-                r.category,
-                r.period,
-                `Opening balance · ${r.description}`,
-              ]),
-            ),
-            "This opening balance already exists.",
-          );
-        }
+        ensure(
+          text(r.roll) && students.some((s) => s.roll === r.roll),
+          "College roll does not match a registered student.",
+        );
+        ensure(
+          categories.includes(r.category) &&
+            validMonth(r.period) &&
+            integer(r.amount) &&
+            text(r.description),
+          "Category, period (YYYY-MM), positive amount in paise and description are required.",
+        );
+        const key = JSON.stringify([
+          r.roll,
+          r.category,
+          r.period,
+          r.description,
+        ]);
+        ensure(!seen.has(key), "Duplicate opening balance row.");
+        seen.add(key);
+        ensure(
+          !existing.has(
+            JSON.stringify([
+              r.roll,
+              r.category,
+              r.period,
+              `Opening balance · ${r.description}`,
+            ]),
+          ),
+          "This opening balance already exists.",
+        );
       } catch (e) {
         errors.push({
           row: index + 2,
@@ -896,6 +889,79 @@ export function registerOperations(
       }
     }
     return errors;
+  }
+  // The hostel admission register (Names, Class, Gender, Disability, Address,
+  // Religion & Caste, Date of Birth, Group, Phone). Rows that cannot be
+  // registered are listed as errors and skipped; a student already registered
+  // with the same name and date of birth is not added again.
+  async function reviewStudents(rows: Row[]) {
+    const errors: { row: string; error: string }[] = [],
+      warnings: { row: string; error: string }[] = [],
+      valid: Row[] = [],
+      known: Row[] = [];
+    const person = (name: string, dob: string) =>
+      `${name.toUpperCase().replace(/[^A-Z]/g, "")}|${dob}`;
+    const registered = new Map(
+      (
+        await db.all(
+          "SELECT s.id,s.code,s.name,s.dob,s.phone,(SELECT COUNT(*) FROM users u WHERE u.student_id=s.id) AS accounts FROM students s WHERE s.dob<>''",
+        )
+      ).map((s) => [person(s.name, s.dob), s]),
+    );
+    const seen = new Set<string>();
+    for (const r of rows) {
+      const where = `${String(r.sheet || "Sheet").slice(0, 40)} row ${Number(r.row) || "?"}`;
+      const field = (key: string, max: number) =>
+        String(r[key] ?? "")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, max);
+      const name = field("name", 120),
+        dob = field("dob", 10),
+        cls = parseClass(field("class", 20)),
+        gender = { F: "Female", M: "Male", FEMALE: "Female", MALE: "Male" }[
+          field("gender", 10).toUpperCase()
+        ];
+      const problem = !name
+        ? "Name is missing."
+        : !cls
+          ? "Class must look like 1 EC (Diploma) or BE."
+          : !gender
+            ? "Gender must be F or M."
+            : !validDate(dob) || dob >= today()
+              ? "Date of birth is missing or not a date."
+              : seen.has(person(name, dob))
+                ? "Same name and date of birth as an earlier row."
+                : "";
+      if (problem) {
+        errors.push({ row: where, error: problem });
+        continue;
+      }
+      seen.add(person(name, dob));
+      const phone = field("phone", 20);
+      const student = {
+        where,
+        name,
+        dob,
+        gender,
+        ...cls!,
+        class: field("class", 20),
+        disability: field("disability", 40),
+        address: field("address", 1000),
+        religion_caste: field("religion_caste", 120),
+        caste_group: field("group", 20),
+        phone: mobile(phone) || phone,
+      };
+      const already = registered.get(person(name, dob));
+      if (already) known.push({ ...student, existing: already });
+      else valid.push(student);
+      if (!mobile(phone))
+        warnings.push({
+          row: where,
+          error: `${name}: ${phone ? `${phone} is not a valid mobile number` : "no mobile number"}. They cannot set up their account until the phone is fixed.`,
+        });
+    }
+    return { errors, warnings, valid, known };
   }
   app.post("/api/imports/preview", async (req, res) => {
     admin(res);
@@ -908,7 +974,8 @@ export function registerOperations(
         rows.every((r) => r && typeof r === "object" && !Array.isArray(r)),
       "Choose a non-empty workbook with at most 5,000 rows.",
     );
-    const errors = await validateImport(kind, rows);
+    const review = kind === "students" ? await reviewStudents(rows) : null;
+    const errors = review ? review.errors : await validateBalances(rows);
     const batch = await db.get(
       "INSERT INTO import_batches (actor_id,kind,rows_json,errors_json,created_at) VALUES (?,?,?,?,?) RETURNING id",
       me(res).id,
@@ -917,11 +984,26 @@ export function registerOperations(
       JSON.stringify(errors),
       now(),
     );
-    res.json({ id: batch.id, rows, errors, count: rows.length });
+    res.json({
+      id: batch.id,
+      count: rows.length,
+      errors,
+      ...(review
+        ? {
+            warnings: review.warnings,
+            students: review.valid,
+            known: review.known.map((k) => ({
+              name: k.name,
+              code: k.existing.code,
+            })),
+          }
+        : { rows }),
+    });
   });
   app.post("/api/imports/:id/commit", async (req, res) => {
     admin(res);
-    const count = await db.transaction(async () => {
+    const b = req.body;
+    const result = await db.transaction(async () => {
       const batch = await db.get(
         "SELECT * FROM import_batches WHERE id=? AND actor_id=?",
         Number(req.params.id),
@@ -929,15 +1011,30 @@ export function registerOperations(
       );
       ensure(batch, "Import preview not found.", 404);
       ensure(!batch.committed_at, "This batch was already imported.", 409);
-      const rows: Row[] = JSON.parse(batch.rows_json),
-        errors = await validateImport(batch.kind, rows);
-      ensure(
-        !errors.length,
-        "Fix all errors and preview the workbook again. No rows were imported.",
-        409,
-      );
+      const rows: Row[] = JSON.parse(batch.rows_json);
+      let count = rows.length,
+        created: Row[] = [],
+        phones = 0;
       if (batch.kind === "students") {
-        const ids = await db.studentIds(rows.length);
+        ensure(
+          typeof b.academic_year === "string" &&
+            /^20\d{2}-20\d{2}$/.test(b.academic_year) &&
+            Number(b.academic_year.slice(5)) ===
+              Number(b.academic_year.slice(0, 4)) + 1,
+          "Choose the academic year, such as 2026-2027.",
+        );
+        const review = await reviewStudents(rows);
+        // Hostel IDs are never reused: each new one is checked against every
+        // student code ever issued, including the ones in this upload.
+        const taken = new Set<string>(
+          (await db.all("SELECT code FROM students")).map((s) => s.code),
+        );
+        const ids = await db.studentIds(review.valid.length);
+        created = review.valid.map((v, i) => {
+          const code = hostelId(v.name, v.idPart, v.dob, taken);
+          taken.add(code);
+          return { ...v, id: ids[i], code };
+        });
         await db.insertRows(
           "students",
           [
@@ -949,43 +1046,69 @@ export function registerOperations(
             "year",
             "room",
             "phone",
-            "guardian",
             "admission_type",
             "joined",
             "course",
             "academic_year",
             "address",
-            "guardian_phone",
+            "gender",
+            "disability",
+            "religion_caste",
+            "dob",
+            "caste_group",
           ],
-          rows.map((r, i) => [
-            ids[i],
-            studentCode(ids[i], r.joined),
-            r.roll.trim(),
-            r.name.trim(),
-            r.department.trim(),
-            r.year,
-            r.room.trim(),
-            r.phone.trim(),
-            r.guardian.trim(),
-            r.admission_type,
-            r.joined,
-            r.course || "B.E.",
-            r.academic_year || "",
-            r.address || "",
-            r.guardian_phone || "",
+          created.map((c) => [
+            c.id,
+            c.code,
+            c.code,
+            c.name,
+            c.department,
+            c.year,
+            "",
+            c.phone,
+            c.year === 1 ? "Fresher" : "Existing",
+            today(),
+            c.course,
+            b.academic_year,
+            c.address,
+            c.gender,
+            c.disability,
+            c.religion_caste,
+            c.dob,
+            c.caste_group,
           ]),
         );
-        await db.insertRows(
-          "room_history",
-          ["student_id", "room", "started", "reason"],
-          rows.map((r, i) => [
-            ids[i],
-            r.room.trim(),
-            r.joined,
-            `Imported · batch ${batch.id}`,
-          ]),
-        );
+        // A corrected sheet fills in phones still missing for students who
+        // have not set up their account.
+        for (const k of review.known)
+          if (
+            !mobile(k.existing.phone) &&
+            mobile(k.phone) &&
+            !k.existing.accounts
+          ) {
+            await db.run(
+              "UPDATE students SET phone=? WHERE id=?",
+              k.phone,
+              k.existing.id,
+            );
+            phones++;
+          }
+        if (b.charge_fees === true)
+          await chargeAdmission(
+            created.map((c) => ({
+              id: c.id,
+              type: c.year === 1 ? "Fresher" : "Existing",
+            })),
+            b.academic_year,
+            me(res),
+          );
+        count = created.length;
       } else {
+        ensure(
+          !(await validateBalances(rows)).length,
+          "Fix all errors and preview the workbook again. No rows were imported.",
+          409,
+        );
         const students = new Map(
           (await db.all("SELECT id,roll FROM students")).map((s) => [
             s.roll,
@@ -1023,11 +1146,20 @@ export function registerOperations(
       await audit(
         me(res),
         "Import committed",
-        `Batch #${batch.id} · ${batch.kind} · ${rows.length} rows`,
+        `Batch #${batch.id} · ${batch.kind} · ${count} rows`,
       );
-      return rows.length;
+      return {
+        count,
+        phones,
+        students: created.map((c) => ({
+          name: c.name,
+          class: c.class,
+          code: c.code,
+          phone: c.phone,
+        })),
+      };
     });
-    res.json({ count });
+    res.json(result);
   });
   app.get("/api/reports", async (req, res) => {
     staff(res);

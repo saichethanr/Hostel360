@@ -4,6 +4,8 @@ import { checkPassword, hashPassword } from "./db.js";
 import { admin, ensure, me, now, supabase, text, integer } from "./http.js";
 import type { Store, Row } from "./store.js";
 import { applicationInput, submitApplication } from "./operations.js";
+import { mobile } from "./hostelId.js";
+import { checkCode, sendCode as sendSms } from "./sms.js";
 
 // Identity belongs to the person; role, approval and student link belong to a
 // community. No community administrator can reset another person's password.
@@ -497,8 +499,156 @@ export function registerCommunities(app: Express, db: Store) {
       hostel_name: res.locals.community.name,
     }),
   );
+  // Students added from the admission register have no email. They prove
+  // their phone with an SMS code, set a password for their Hostel ID, and sign
+  // in with the Hostel ID. The same steps reset a forgotten password.
+  const isHostelId = (v: unknown) =>
+    typeof v === "string" && /^HST[A-Z0-9]{6,20}$/i.test(v.trim());
+  const hostelEmail = (id: string) => `${id.toLowerCase()}@hostel-id.invalid`;
+  async function studentByHostelId(raw: unknown) {
+    ensure(isHostelId(raw), "Enter your Hostel ID, such as HSTAAN1EC070508.");
+    const s = await db.get(
+      "SELECT id,code,name,phone FROM students WHERE upper(code)=upper(?) AND status='Active'",
+      String(raw).trim(),
+    );
+    ensure(
+      s,
+      "No student has this Hostel ID. Check it with the hostel office.",
+      404,
+    );
+    return s;
+  }
+  app.post("/api/student-access/code", async (req, res) => {
+    const s = await studentByHostelId(req.body.hostel_id);
+    await limit(`sms:${s.code}`);
+    const phone = mobile(s.phone);
+    ensure(
+      phone,
+      "There is no valid mobile number for this Hostel ID. Ask the hostel office to update it.",
+      409,
+    );
+    const last = await db.get(
+      "SELECT sent_at FROM phone_codes WHERE student_id=?",
+      s.id,
+    );
+    ensure(
+      !last || Date.now() - last.sent_at > 60_000,
+      "A code was sent less than a minute ago. Wait a minute before asking again.",
+      429,
+    );
+    // code_hash keeps the reference that checks the code, never the code.
+    const reference = await sendSms(phone);
+    await db.run(
+      `INSERT INTO phone_codes (student_id,code_hash,sent_at,expires,attempts,token_hash) VALUES (?,?,?,?,0,NULL) ON CONFLICT(${db.key("student_id")}) DO UPDATE SET code_hash=excluded.code_hash,sent_at=excluded.sent_at,expires=excluded.expires,attempts=0,token_hash=NULL`,
+      s.id,
+      reference,
+      Date.now(),
+      Date.now() + 10 * 60_000,
+    );
+    res.json({ phone: `******${phone.slice(-4)}` });
+  });
+  app.post("/api/student-access/verify", async (req, res) => {
+    const s = await studentByHostelId(req.body.hostel_id);
+    const row = await db.get(
+      "SELECT * FROM phone_codes WHERE student_id=?",
+      s.id,
+    );
+    ensure(
+      row && !row.token_hash && row.expires > Date.now() && row.attempts < 5,
+      "This code has expired. Request a new one.",
+      400,
+    );
+    const code = String(req.body.code || "").trim();
+    if (!(await checkCode(row.code_hash, code))) {
+      await db.run(
+        "UPDATE phone_codes SET attempts=attempts+1 WHERE student_id=?",
+        s.id,
+      );
+      ensure(false, "That code is incorrect. Check the SMS and try again.");
+    }
+    const token = randomBytes(24).toString("hex");
+    await db.run(
+      "UPDATE phone_codes SET token_hash=?,expires=? WHERE student_id=?",
+      digest(token),
+      Date.now() + 15 * 60_000,
+      s.id,
+    );
+    res.json({ token, name: s.name });
+  });
+  app.post("/api/student-access/password", async (req, res) => {
+    const b = req.body;
+    const s = await studentByHostelId(b.hostel_id);
+    ensure(
+      text(b.password, 200) && b.password.length >= 12,
+      "Use a password of at least 12 characters.",
+    );
+    const row = await db.get(
+      "SELECT * FROM phone_codes WHERE student_id=?",
+      s.id,
+    );
+    ensure(
+      row?.token_hash &&
+        typeof b.token === "string" &&
+        digest(b.token) === row.token_hash &&
+        row.expires > Date.now(),
+      "Verify your phone number again.",
+      400,
+    );
+    const email = hostelEmail(s.code);
+    await db.transaction(async () => {
+      let person = await db.get(
+        "SELECT * FROM identities WHERE email=?",
+        email,
+      );
+      if (person)
+        await db.run(
+          "UPDATE identities SET password=?,version=version+1 WHERE id=?",
+          hashPassword(b.password),
+          person.id,
+        );
+      else {
+        person = { id: randomUUID() };
+        await db.run(
+          "INSERT INTO identities (id,email,password) VALUES (?,?,?)",
+          person.id,
+          email,
+          hashPassword(b.password),
+        );
+      }
+      if (
+        !(await db.get("SELECT id FROM users WHERE identity_id=?", person.id))
+      )
+        await db.run(
+          "INSERT INTO users (name,email,password,role,student_id,identity_id,membership_status) VALUES (?,?,'identity','Student',?,?,'Approved')",
+          s.name,
+          email,
+          s.id,
+          person.id,
+        );
+      await db.run("DELETE FROM phone_codes WHERE student_id=?", s.id);
+      await log(s.name, "Student password set", s.code);
+    });
+    res.json({ ok: true, hostel_id: s.code });
+  });
+  async function hostelIdentity(b: Row) {
+    const s = await studentByHostelId(b.email);
+    await limit(`login:${s.code}`);
+    const person = await db.get(
+      "SELECT * FROM identities WHERE email=?",
+      hostelEmail(s.code),
+    );
+    ensure(person, "Set up your password with your Hostel ID first.", 401);
+    ensure(
+      text(b.password, 200) && checkPassword(b.password, person.password),
+      "Hostel ID or password is incorrect.",
+      401,
+    );
+    return person;
+  }
   app.post("/api/login", async (req, res) => {
-    const person = await identity(req.body);
+    const person = isHostelId(req.body.email)
+      ? await hostelIdentity(req.body)
+      : await identity(req.body);
     const user = await db.get(
       "SELECT * FROM users WHERE identity_id=?",
       person.id,
