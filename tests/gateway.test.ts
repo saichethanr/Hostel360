@@ -1004,7 +1004,10 @@ test(
         // One Management due of ₹30 from the fee structure via promotion.
         await request("/fee-structure", a, admin, {
           ...Object.fromEntries(Object.keys(feeDefaults).map((k) => [k, 0])),
+          // Each student type has its own fees; this student may be
+          // Diploma or B.E.
           fee_existing_management_development: 3000,
+          fee_be_existing_management_development: 3000,
         });
         const promote = (academic_year: string) =>
           request("/students/promote", a, admin, {

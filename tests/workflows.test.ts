@@ -465,30 +465,66 @@ test("mess finalization checks completeness, preview staleness and month-end; fi
   assert.equal((await finalize(current)).status, 400);
 });
 
-test("student registration retains both identifiers and rejects duplicate roll numbers without adding a second record", async (t) => {
+test("the Admin adds a student from the details template with a Hostel ID, and edits their details later", async (t) => {
   const f = await fixture(t);
-  const manager = await f.login("Manager", 2);
+  const admin = await f.login("Admin", 1),
+    manager = await f.login("Manager", 2);
   const body = {
     name: "New Student",
-    roll: "UNIQUE-ROLL",
-    department: "Civil",
+    course: "Diploma",
+    department: "ec",
     year: 2,
-    room: "B-104",
-    phone: "9876543210",
-    guardian: "Test Guardian",
+    gender: "Female",
+    dob: "2008-04-09",
+    phone: "+91 98765 43210",
+    disability: "HI",
+    address: "Mysuru",
+    religion_caste: "Hindu",
+    caste_group: "GM",
     admission_type: "Existing",
     joined: "2025-03-01",
+    academic_year: "2025-2026",
   };
-  const created = await f.request("/students", manager, body);
-  assert.equal(created.status, 201);
-  assert.equal((await f.request("/students", manager, body)).status, 409);
-  const w: Workspace = (await f.request("/workspace", manager)).body;
-  assert.equal(w.students.length, 3);
+  assert.equal((await f.request("/students", manager, body)).status, 403);
+  // Each type has its own years: B.E. starts in Year 2.
+  assert.equal(
+    (await f.request("/students", admin, { ...body, course: "B.E.", year: 1 }))
+      .status,
+    400,
+  );
+  const created = await f.request("/students", admin, body);
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  assert.equal((await f.request("/students", admin, body)).status, 409);
+  let w: Workspace = (await f.request("/workspace", admin)).body;
   const student = w.students.find((s) => s.id === created.body.id)!;
-  assert.equal(student.code, "JSSPDA-2025-0003");
-  assert.equal(student.roll, "UNIQUE-ROLL");
-  assert.equal(student.guardian, "Test Guardian");
-  assert.equal(student.status, "Active");
+  assert.deepEqual(
+    [
+      student.code,
+      student.department,
+      student.year,
+      student.semester,
+      student.phone,
+      student.course,
+    ],
+    ["HSTNEW2EC080409", "EC", 2, 3, "9876543210", "Diploma"],
+  );
+  const edited = await f.request(`/students/${student.id}/details`, admin, {
+    ...body,
+    name: "New Student Kumar",
+    course: "B.E.",
+    year: 3,
+  });
+  assert.equal(edited.status, 200, JSON.stringify(edited.body));
+  w = (await f.request("/workspace", admin)).body;
+  const after = w.students.find((s) => s.id === student.id)!;
+  assert.deepEqual(
+    [after.name, after.code, after.course, after.department, after.year],
+    ["New Student Kumar", "HSTNEW2EC080409", "B.E.", "BE", 3],
+  );
+  assert.equal(
+    (await f.request(`/students/${student.id}/details`, manager, body)).status,
+    403,
+  );
 });
 
 test("approval and year promotion charge the admission fee structure once per academic year; issued dues stay fixed", async (t) => {

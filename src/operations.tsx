@@ -6,6 +6,7 @@ import {
   type FormEvent,
 } from "react";
 import { admissionHeads, feeKey } from "../server/challan";
+import { courseOf, courses } from "../server/hostelId";
 import { Moon, Sun } from "lucide-react";
 import {
   blockLetter,
@@ -1277,7 +1278,7 @@ export function Admissions({
             <>
               <Form
                 title="Assign room & approve"
-                description={`One step: this adds the student to the register with this room and puts the ${selected.admission_type.toLowerCase()} admission fees (${money(admissionTotal(data.settings, selected.admission_type))}) for ${selected.academic_year} in their dues.`}
+                description={`One step: this adds the student to the register with this room and puts the ${selected.admission_type.toLowerCase()} admission fees (${money(admissionTotal(data.settings, selected.admission_type, selected.course))}) for ${selected.academic_year} in their dues.`}
                 before={<RoomPicker data={data} />}
                 fields={[
                   {
@@ -1604,18 +1605,20 @@ export function BlocksSettings({
 // Admission fees by student type, one amount per printed challan head. The
 // fresher's Fund includes the refundable mess caution deposit.
 type FeeType = "fresher" | "existing";
-const feeKeys = (type: FeeType) =>
+const feeKeys = (type: FeeType, course = "diploma") =>
   admissionHeads.flatMap(({ category, heads }) =>
-    heads.map((h) => feeKey(type, category, h.key)),
+    heads.map((h) => feeKey(type, category, h.key, course)),
   );
+// Admission fees for one student type (Diploma, B.E. or PUC).
 export const admissionTotal = (
   settings: Record<string, string>,
   type: string,
+  course = "Diploma",
 ) =>
-  feeKeys(type === "Fresher" ? "fresher" : "existing").reduce(
-    (sum, k) => sum + Number(settings[k] || 0),
-    0,
-  );
+  feeKeys(
+    type === "Fresher" ? "fresher" : "existing",
+    courseOf(course).key,
+  ).reduce((sum, k) => sum + Number(settings[k] || 0), 0);
 export function FeeStructure({
   data,
   onSaved,
@@ -1623,7 +1626,11 @@ export function FeeStructure({
   data: Workspace;
   onSaved: (m: string) => Promise<void>;
 }) {
-  const keys = [...feeKeys("fresher"), ...feeKeys("existing")];
+  const keys = courses.flatMap((c) => [
+    ...feeKeys("fresher", c.key),
+    ...feeKeys("existing", c.key),
+  ]);
+  const [course, setCourse] = useState<string>("diploma");
   const [fees, setFees] = useState<Record<string, string>>(() =>
     Object.fromEntries(
       keys.map((k) => [k, String(Number(data.settings[k] || 0) / 100)]),
@@ -1634,11 +1641,14 @@ export function FeeStructure({
   const edits = useChanged(JSON.stringify(fees));
   const paise = (k: string) => Math.round(Number(fees[k] || 0) * 100);
   const total = (type: FeeType) =>
-    feeKeys(type).reduce((sum, k) => sum + paise(k), 0);
+    feeKeys(type, course).reduce((sum, k) => sum + paise(k), 0);
   const subtotal = (type: FeeType, category: string) =>
     admissionHeads
       .find((g) => g.category === category)!
-      .heads.reduce((sum, h) => sum + paise(feeKey(type, category, h.key)), 0);
+      .heads.reduce(
+        (sum, h) => sum + paise(feeKey(type, category, h.key, course)),
+        0,
+      );
   const card = (type: FeeType, title: string, hint: string) => (
     <div className="fee-card">
       <h3>{title}</h3>
@@ -1650,7 +1660,7 @@ export function FeeStructure({
             <span>{money(subtotal(type, category))}</span>
           </strong>
           {heads.map((h) => {
-            const key = feeKey(type, category, h.key);
+            const key = feeKey(type, category, h.key, course);
             return (
               <label className="fee-line" key={key}>
                 <span>{h.label}</span>
@@ -1680,7 +1690,7 @@ export function FeeStructure({
       </div>
     </div>
   );
-  const caution = paise("fee_fresher_fund_caution");
+  const caution = paise(feeKey("fresher", "Fund", "caution", course));
   const fundGap = subtotal("fresher", "Fund") - subtotal("existing", "Fund");
   return (
     <section className="panel fee-structure">
@@ -1689,11 +1699,27 @@ export function FeeStructure({
           <h2>Admission fee structure</h2>
           <p>
             Charged once per academic year, split into the heads printed on the
-            hostel challans. Freshers are charged when the Admin approves their
-            registration; existing students when they are promoted to the next
-            year. Dues already issued never change.
+            hostel challans. Each student type (Diploma, B.E., PUC) has its own
+            fees; the mess bill is the same for everyone. Existing students are
+            charged when they are promoted to the next year. Dues already issued
+            never change.
           </p>
         </div>
+      </div>
+      <div className="tabs fee-course-tabs" aria-label="Student type">
+        {courses.map((c) => (
+          <button
+            key={c.key}
+            type="button"
+            className={course === c.key ? "active" : ""}
+            onClick={() => setCourse(c.key)}
+          >
+            {c.name} ·{" "}
+            {money(
+              feeKeys("fresher", c.key).reduce((sum, k) => sum + paise(k), 0),
+            )}
+          </button>
+        ))}
       </div>
       <form
         onSubmit={async (e) => {
@@ -1750,29 +1776,45 @@ function Promotion({
   const y = Number(year(data.today).slice(5));
   const [academicYear, setAcademicYear] = useState(`${y}-${y + 1}`);
   const active = data.students.filter((s) => s.status === "Active");
-  // Students already in this academic year or a later one are done.
+  // One group at a time: a student type and year, such as Diploma Year 1.
+  const groups = courses.flatMap((c) =>
+    Array.from({ length: c.max - c.min + 1 }, (_, i) => ({
+      course: c.name,
+      year: c.min + i,
+      final: c.min + i === c.max,
+    })),
+  );
+  const [group, setGroup] = useState(0);
+  const g = groups[group];
+  const inGroup = active.filter(
+    (s) => courseOf(s.course).name === g.course && s.year === g.year,
+  );
+  // Students already moved to this academic year or a later one are done.
   const done = (s: Student) =>
     !!s.academic_year && s.academic_year >= academicYear;
-  const ready = active.filter((s) => !done(s));
-  // Everyone in Year 1 and 2 is selected by default, whatever the year typed.
-  const [picked, setPicked] = useState<Set<number>>(
-    () => new Set(active.filter((s) => s.year < 3).map((s) => s.id)),
-  );
+  const ready = inGroup.filter((s) => !done(s));
+  // Everyone starts ticked; untick the students who failed. They move to the
+  // new academic year but stay in the same Year.
   const [failed, setFailed] = useState<Set<number>>(() => new Set());
-  // Year 3 is final: those students take part only when they failed.
-  const included = (s: Student) =>
-    picked.has(s.id) && (s.year < 3 || failed.has(s.id));
-  const chosen = ready.filter(included);
-  const repeating = chosen.filter((s) => failed.has(s.id));
-  const fee = admissionTotal(data.settings, "Existing");
+  const [search, setSearch] = useState("");
+  const shown = inGroup.filter((s) =>
+    [s.name, s.code, s.department].some((v) =>
+      v.toLowerCase().includes(search.toLowerCase()),
+    ),
+  );
+  const repeating = ready.filter((s) => failed.has(s.id));
+  const promoted = g.final ? [] : ready.filter((s) => !failed.has(s.id));
+  // Final-year students are only moved when they failed and repeat.
+  const moving = g.final ? repeating : ready;
+  const fee = admissionTotal(data.settings, "Existing", g.course);
   const [error, setError] = useState(""),
     [busy, setBusy] = useState(false);
   const { ask, dialog } = useConfirm();
-  const toggle = (set: Set<number>, id: number, on: boolean) => {
-    const next = new Set(set);
-    if (on) next.add(id);
-    else next.delete(id);
-    return next;
+  const toggle = (id: number, promote: boolean) => {
+    const next = new Set(failed);
+    if (promote) next.delete(id);
+    else next.add(id);
+    setFailed(next);
   };
   return (
     <section className="panel">
@@ -1781,15 +1823,38 @@ function Promotion({
         <div>
           <h2>Promote students to the next year</h2>
           <p>
-            At the end of the year, promote everyone in one step: Year 1 → 2 and
-            Year 2 → 3. Tick <strong>Failed</strong> for students who repeat
-            their year; their academic year changes but their Year stays the
-            same. Everyone selected gets the existing-student admission fees (
-            {money(fee)}) for the new academic year.
+            Choose a group. Everyone in it is ticked to move up a year; search
+            for students who failed and untick them. They move to the new
+            academic year but repeat their Year. Everyone moved gets the{" "}
+            {g.course} existing-student admission fees ({money(fee)}); unpaid
+            balances carry forward.
           </p>
         </div>
       </div>
       <div className="table-toolbar">
+        <label>
+          Group{" "}
+          <select
+            value={group}
+            onChange={(e) => {
+              setGroup(Number(e.target.value));
+              setFailed(new Set());
+            }}
+          >
+            {groups.map((x, i) => (
+              <option key={`${x.course}${x.year}`} value={i}>
+                {x.course} Year {x.year} (
+                {
+                  active.filter(
+                    (s) =>
+                      courseOf(s.course).name === x.course && s.year === x.year,
+                  ).length
+                }
+                )
+              </option>
+            ))}
+          </select>
+        </label>
         <label>
           New academic year{" "}
           <input
@@ -1800,70 +1865,55 @@ function Promotion({
             aria-label="New academic year"
           />
         </label>
+        <input
+          type="search"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="Search a student…"
+          aria-label="Search students"
+        />
         <span>
-          {chosen.length - repeating.length} promoted · {repeating.length}{" "}
-          repeating
+          {g.final
+            ? `Final year: ${repeating.length} repeating`
+            : `${promoted.length} to Year ${g.year + 1} · ${repeating.length} repeating`}
         </span>
       </div>
+      {g.final && (
+        <p className="notice">
+          Year {g.year} is the last {g.course} year. Untick only students who
+          failed and repeat Year {g.year}; the others are not moved.
+        </p>
+      )}
       <Table
-        headers={[
-          <input
-            type="checkbox"
-            aria-label="Select all"
-            checked={
-              !!chosen.length &&
-              chosen.length ===
-                ready.filter((s) => s.year < 3 || failed.has(s.id)).length
-            }
-            onChange={(e) =>
-              setPicked(new Set(e.target.checked ? ready.map((s) => s.id) : []))
-            }
-          />,
-          "Student",
-          "Now",
-          "Failed",
-          "After",
-        ]}
-        rows={active.map((s) => {
+        headers={[g.final ? "Passed" : "Promote", "Student", "Now", "After"]}
+        rows={shown.map((s) => {
           const finished = done(s),
-            isFailed = failed.has(s.id),
-            final = s.year >= 3 && !isFailed;
+            isFailed = failed.has(s.id);
           return [
             <input
               type="checkbox"
-              aria-label={`Include ${s.name}`}
-              disabled={finished || final}
-              checked={!finished && included(s)}
-              onChange={(e) =>
-                setPicked(toggle(picked, s.id, e.target.checked))
-              }
+              aria-label={`Promote ${s.name}`}
+              disabled={finished}
+              checked={!finished && !isFailed}
+              onChange={(e) => toggle(s.id, e.target.checked)}
             />,
             <>
               <strong>{s.name}</strong>
-              <small>{s.code}</small>
+              <small>
+                {s.code} · {s.department}
+              </small>
             </>,
             `Year ${s.year} · ${s.academic_year || "—"}`,
-            <label className="inline-check">
-              <input
-                type="checkbox"
-                aria-label={`${s.name} failed`}
-                disabled={finished}
-                checked={isFailed}
-                onChange={(e) => {
-                  setFailed(toggle(failed, s.id, e.target.checked));
-                  if (e.target.checked) setPicked(toggle(picked, s.id, true));
-                }}
-              />{" "}
-              Failed
-            </label>,
             finished ? (
               <span className="badge">Already in {s.academic_year}</span>
-            ) : final ? (
-              <span className="badge">Final year</span>
-            ) : !included(s) ? (
-              "Not included"
+            ) : isFailed ? (
+              <span className="badge amber">
+                Repeats Year {s.year} · {academicYear}
+              </span>
+            ) : g.final ? (
+              "Not moved"
             ) : (
-              `Year ${isFailed ? s.year : s.year + 1}${isFailed ? " (repeat)" : ""} · ${academicYear} · ${money(fee)} due`
+              `Year ${s.year + 1} · ${academicYear}`
             ),
           ];
         })}
@@ -1871,13 +1921,13 @@ function Promotion({
       {error && <p className="notice danger">{error}</p>}
       <button
         className="button"
-        disabled={busy || !chosen.length}
+        disabled={busy || !moving.length}
         onClick={async () => {
           setError("");
           if (
             !(await ask({
-              title: `Move ${chosen.length} student${chosen.length === 1 ? "" : "s"} to ${academicYear}?`,
-              body: `${chosen.length - repeating.length} promoted to the next year and ${repeating.length} repeating their year. This adds ${money(fee * chosen.length)} in admission fees to their dues. It cannot be undone.`,
+              title: `Move ${moving.length} student${moving.length === 1 ? "" : "s"} to ${academicYear}?`,
+              body: `${promoted.length} promoted to Year ${g.year + 1} and ${repeating.length} repeating Year ${g.year}. This adds ${money(fee * moving.length)} in admission fees to their dues. It cannot be undone.`,
               confirm: "Promote",
             }))
           )
@@ -1890,9 +1940,10 @@ function Promotion({
               total: number;
             }>("/students/promote", {
               academic_year: academicYear,
-              student_ids: chosen.map((s) => s.id),
+              student_ids: moving.map((s) => s.id),
               failed_ids: repeating.map((s) => s.id),
             });
+            setFailed(new Set());
             await onSaved(
               `${r.promoted} promoted, ${r.repeating} repeating. ${money(r.total)} added to their dues.`,
             );
@@ -1903,7 +1954,11 @@ function Promotion({
           }
         }}
       >
-        {busy ? "Promoting…" : `Promote ${chosen.length} students`}
+        {busy
+          ? "Promoting…"
+          : g.final
+            ? `Move ${repeating.length} repeating students`
+            : `Promote ${promoted.length} · ${repeating.length} repeating`}
       </button>
     </section>
   );

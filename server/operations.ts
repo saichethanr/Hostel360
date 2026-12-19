@@ -6,7 +6,14 @@ import { archive, saveBackup } from "./backup.js";
 import { type Store, type Row } from "./store.js";
 import { blockLetter, parseBlocks, roomList } from "./rooms.js";
 import { admissionHeads, feeKey } from "./challan.js";
-import { hostelId, mobile, parseClass, studentFlags } from "./hostelId.js";
+import {
+  courseOf,
+  courses,
+  hostelId,
+  mobile,
+  parseClass,
+  studentFlags,
+} from "./hostelId.js";
 import {
   ensure,
   today,
@@ -109,25 +116,31 @@ const startingFees: Record<string, number> = {
   establishment_establishment: 840000,
 };
 export const feeDefaults: Record<string, string> = Object.fromEntries(
-  types.flatMap((type) =>
-    admissionHeads.flatMap(({ category, heads }) =>
-      heads.map(({ key }) => {
-        const k = feeKey(type, category, key);
-        const amount =
-          type === "fresher" && k === "fee_fresher_fund_caution"
-            ? 400000
-            : (startingFees[`${category.toLowerCase()}_${key}`] ?? 0);
-        return [k, String(amount)];
-      }),
+  courses.flatMap((course) =>
+    types.flatMap((type) =>
+      admissionHeads.flatMap(({ category, heads }) =>
+        heads.map(({ key }) => {
+          const amount =
+            type === "fresher" && category === "Fund" && key === "caution"
+              ? 400000
+              : (startingFees[`${category.toLowerCase()}_${key}`] ?? 0);
+          return [feeKey(type, category, key, course.key), String(amount)];
+        }),
+      ),
     ),
   ),
 );
-const feeLines = (type: string) =>
+const feeLines = (type: string, course: string) =>
   admissionHeads.flatMap(({ category, heads }) =>
     heads.map(({ key, label }) => ({
       category,
       label,
-      key: feeKey(type === "Fresher" ? "fresher" : "existing", category, key),
+      key: feeKey(
+        type === "Fresher" ? "fresher" : "existing",
+        category,
+        key,
+        courseOf(course).key,
+      ),
     })),
   );
 // Saves a PDF, PNG or JPEG (2 MB max) privately for a student and records
@@ -199,8 +212,15 @@ export function registerOperations(
     actor: { id: number },
   ) {
     const fees = await settings();
+    // Each student type (Diploma, B.E., PUC) has its own admission fees.
+    const course = new Map<number, string>(
+      (await db.all("SELECT id,course FROM students")).map((s) => [
+        s.id,
+        s.course,
+      ]),
+    );
     const rows = students.flatMap(({ id, type }) =>
-      feeLines(type)
+      feeLines(type, course.get(id) || "Diploma")
         .map((l) => ({ ...l, studentId: id, amount: Number(fees[l.key]) }))
         .filter((l) => l.amount > 0),
     );
@@ -324,10 +344,177 @@ export function registerOperations(
     await audit(actor, "Student registered", `${b.name} · ${code}`);
     return next;
   }
+  // The student details template, as in the hostel register. The Admin
+  // adds students with it and can correct any detail later; the Hostel ID
+  // never changes.
+  function templateInput(b: Row) {
+    ensure(text(b.name, 120), "Enter the student's name.");
+    const course = courses.find((c) => c.name === b.course);
+    ensure(course, "Choose Diploma, B.E. or PUC.");
+    const c = course!;
+    ensure(
+      Number.isInteger(b.year) && b.year >= c.min && b.year <= c.max,
+      `${c.name} students are in Year ${c.min} to ${c.max}.`,
+    );
+    const department =
+      c.name === "Diploma"
+        ? String(b.department || "")
+            .trim()
+            .toUpperCase()
+        : c.name === "B.E."
+          ? "BE"
+          : "PUC";
+    ensure(
+      /^[A-Z]{2,4}$/.test(department),
+      "Enter the Diploma branch, such as EC.",
+    );
+    ensure(["Female", "Male"].includes(b.gender), "Choose Female or Male.");
+    ensure(
+      !b.dob || (validDate(b.dob) && b.dob < today()),
+      "Enter a valid date of birth.",
+    );
+    ensure(!b.phone || mobile(b.phone), "Enter a 10-digit mobile number.");
+    ensure(
+      !b.guardian_phone || mobile(b.guardian_phone),
+      "Enter a valid 10-digit parent phone number.",
+    );
+    ensure(
+      ["Fresher", "Existing"].includes(b.admission_type),
+      "Choose Fresher or Existing.",
+    );
+    const str = (key: string, max: number) => {
+      ensure(
+        b[key] === undefined ||
+          b[key] === null ||
+          (typeof b[key] === "string" && b[key].length <= max),
+        `Invalid ${key.replace("_", " ")}.`,
+      );
+      return String(b[key] ?? "")
+        .replace(/\s+/g, " ")
+        .trim();
+    };
+    return {
+      name: b.name.replace(/\s+/g, " ").trim(),
+      course: c.name,
+      department,
+      year: b.year as number,
+      semester: (b.year as number) * 2 - 1,
+      gender: b.gender as string,
+      dob: (b.dob as string) || "",
+      phone: mobile(b.phone || ""),
+      guardian: str("guardian", 120),
+      guardian_phone: mobile(b.guardian_phone || ""),
+      disability: str("disability", 40),
+      address: str("address", 1000),
+      religion_caste: str("religion_caste", 120),
+      caste_group: str("caste_group", 20),
+      admission_type: b.admission_type as string,
+    };
+  }
   app.post("/api/students", async (req, res) => {
-    staff(res);
-    const id = await db.transaction(() => addStudent(req.body, me(res)));
+    admin(res);
+    const b = req.body;
+    const t = templateInput(b);
+    ensure(
+      validDate(b.joined) && b.joined <= today(),
+      "Enter a valid joining date, not in the future.",
+    );
+    ensure(
+      typeof b.academic_year === "string" &&
+        /^20\d{2}-20\d{2}$/.test(b.academic_year),
+      "Enter the academic year, such as 2026-2027.",
+    );
+    const room = typeof b.room === "string" ? b.room.trim() : "";
+    const id = await db.transaction(async () => {
+      if (room) await checkRoom(room);
+      ensure(
+        !(await db.get(
+          "SELECT id FROM students WHERE upper(name)=upper(?) AND dob=? AND dob<>''",
+          t.name,
+          t.dob,
+        )),
+        "A student with this name and date of birth is already registered.",
+        409,
+      );
+      // Hostel ID from the name, class and birth date, never reused.
+      const taken = new Set<string>(
+        (await db.all("SELECT code FROM students")).map((s) => s.code),
+      );
+      const code = hostelId(
+        t.name,
+        t.course === "Diploma" ? `${t.year}${t.department}` : t.department,
+        t.dob,
+        taken,
+      );
+      const [next] = await db.studentIds(1);
+      await db.insertRows(
+        "students",
+        [
+          "id",
+          "code",
+          "roll",
+          ...Object.keys(t),
+          "room",
+          "joined",
+          "academic_year",
+        ],
+        [
+          [
+            next,
+            code,
+            code,
+            ...Object.values(t),
+            room,
+            b.joined,
+            b.academic_year,
+          ],
+        ],
+      );
+      if (room)
+        await db.run(
+          "INSERT INTO room_history (student_id,room,started,reason) VALUES (?,?,?,'Initial admission')",
+          next,
+          room,
+          b.joined,
+        );
+      if (b.charge_fees === true)
+        await chargeAdmission(
+          [{ id: next, type: t.admission_type }],
+          b.academic_year,
+          me(res),
+        );
+      await audit(me(res), "Student registered", `${t.name} · ${code}`);
+      return next;
+    });
     res.status(201).json({ id });
+  });
+  // The Admin corrects a student's details. Fees already issued stay.
+  app.post("/api/students/:id/details", async (req, res) => {
+    admin(res);
+    const t = templateInput(req.body);
+    await db.transaction(async () => {
+      const s = await db.get(
+        "SELECT * FROM students WHERE id=?",
+        Number(req.params.id),
+      );
+      ensure(s, "Student not found.", 404);
+      await db.run(
+        `UPDATE students SET ${Object.keys(t)
+          .map((k) => `${k}=?`)
+          .join(",")} WHERE id=?`,
+        ...Object.values(t),
+        s.id,
+      );
+      const changed = Object.fromEntries(
+        Object.entries(t).filter(([k, v]) => String(s[k] ?? "") !== String(v)),
+      );
+      await audit(
+        me(res),
+        "Student details edited",
+        `${s.code} · ${JSON.stringify(changed)}`,
+      );
+    });
+    res.json({ ok: true });
   });
   // Fix a flagged student: only fields the Flagged students page lists as
   // wrong can change, so approved details stay as they were. The Hostel ID
@@ -690,8 +877,9 @@ export function registerOperations(
     });
     res.json({ ok: true });
   });
-  // Year-end promotion: Year 1 → 2 and 2 → 3, each charged the Existing
-  // student admission fees for the new academic year.
+  // Year-end promotion: each student moves up a year within their type's
+  // years (Diploma 1–3, B.E. 2–4, PUC 1–2) and is charged that type's
+  // Existing student admission fees for the new academic year.
   app.post("/api/students/promote", async (req, res) => {
     admin(res);
     const b = req.body;
@@ -723,7 +911,7 @@ export function registerOperations(
         const s = await db.get("SELECT * FROM students WHERE id=?", id);
         ensure(s && s.status === "Active", "Choose active students only.");
         ensure(
-          failed.has(id) || s.year < 3,
+          failed.has(id) || s.year < courseOf(s.course).max,
           `${s.name} is already in Year ${s.year}, the final year.`,
         );
         // Students only move forward to a later academic year.

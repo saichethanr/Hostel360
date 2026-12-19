@@ -2,10 +2,24 @@
 // e.g. HSTAAN1EC070508 for AANCHAL VERMA, 1 EC, born 2007-05-08. Diploma
 // classes keep their semester and branch ("1 EC" → 1EC); B.E. is just BE.
 
-// Class is a number + department: "2 EC" → Diploma, Year 2, branch EC. The
-// admission register numbers classes by year (1–3); the mess registers use
-// Roman semesters ("III EC" is Semester 3, Year 2). A register year is in its
-// odd (first) semester when uploaded. "BE" (or "2 BE") → B.E.
+// Student types. Each has its own admission fees and years: Diploma 1–3,
+// B.E. 2–4 (students join in the second year), PUC 1–2. The mess bill is the
+// same for everyone.
+export const courses = [
+  { name: "Diploma", key: "diploma", min: 1, max: 3 },
+  { name: "B.E.", key: "be", min: 2, max: 4 },
+  { name: "PUC", key: "puc", min: 1, max: 2 },
+] as const;
+export type CourseName = (typeof courses)[number]["name"];
+export const courseOf = (name: string) =>
+  courses.find((c) => c.name === name) || courses[0];
+
+// Class is year + department, as written in the hostel registers: "2 EC" or
+// "II EC" is Diploma Year 2, branch EC; "BE" or "II BE" is B.E. (Year 2 when
+// not written); "PUC" or "I PUC" is PUC. A leading R (repeating) is ignored.
+// Old mess registers wrote Diploma semesters, so a number above 3 for Diploma
+// is a semester ("V CS" is Year 3). Students are in the year's first
+// (odd) semester.
 const roman: Record<string, number> = {
   I: 1,
   II: 2,
@@ -15,23 +29,34 @@ const roman: Record<string, number> = {
   VI: 6,
 };
 export function parseClass(raw: string) {
-  let s = raw.toUpperCase().replace(/\s+/g, " ").trim();
-  let semester = 0;
-  const r = /^(VI|IV|V|I{1,3}) ?/.exec(s);
-  if (r && /^(VI|IV|V|I{1,3})( |$)/.test(s)) {
-    semester = roman[r[1]];
-    s = `${Math.ceil(semester / 2)} ${s.slice(r[0].length)}`.trim();
-  }
-  const be = /^(?:([1-6]) ?)?B\.? ?E\.?$/.exec(s);
-  const diploma = be ? null : /^([1-6]) ?([A-Z]{1,4})$/.exec(s);
-  if (!be && !diploma) return null;
-  const year = Number((be ? be[1] : diploma![1]) || 1);
+  const s = raw
+    .toUpperCase()
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^R\s*(?=[IV\d])/, "");
+  const m =
+    /^(?:(VI|IV|V|I{1,3}|[1-6])(?: |(?=[A-Z])))?\s*(B\.? ?E\.?|PUC|[A-Z]{2,4})$/.exec(
+      s,
+    );
+  if (!m) return null;
+  const n = m[1] ? (roman[m[1]] ?? Number(m[1])) : 0;
+  const dept = m[2].replace(/[. ]/g, "");
+  const course = courseOf(
+    dept === "BE" ? "B.E." : dept === "PUC" ? "PUC" : "Diploma",
+  );
+  if (course.name === "Diploma" && !n) return null;
+  const year = !n
+    ? course.min
+    : course.name === "Diploma" && n > 3
+      ? Math.ceil(n / 2)
+      : n;
+  if (year < course.min || year > course.max) return null;
   return {
-    semester: semester || year * 2 - 1,
+    semester: year * 2 - 1,
     year,
-    department: be ? "BE" : diploma![2],
-    course: be ? "B.E." : diploma![2] === "PUC" ? "PUC" : "Diploma",
-    idPart: be ? "BE" : `${semester || year}${diploma![2]}`,
+    department: dept,
+    course: course.name,
+    idPart: course.name === "Diploma" ? `${year}${dept}` : dept,
   };
 }
 

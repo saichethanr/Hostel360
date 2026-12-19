@@ -464,15 +464,14 @@ test(
         const setup = async (c: typeof a, name: string, amount: number) => {
           const s = await request("/students", c.code, c.cookie, {
             name,
-            roll: "SHARED-ROLL",
             department: "CS",
             year: 1,
-            room: "A1",
+            gender: "Male",
+            dob: "2008-01-01",
             phone: "9999999999",
-            guardian: "Guardian",
             admission_type: "Fresher",
             joined: "2025-01-01",
-            course: "B.E.",
+            course: "Diploma",
             academic_year: "2025-2026",
           });
           assert.equal(s.status, 201, JSON.stringify(s.body));

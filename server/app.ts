@@ -391,6 +391,14 @@ export function createApp(
             ).count,
           }
         : {}),
+      // Which payment settled which due, for the DCB reports.
+      ...(user.role === "Admin" || user.role === "Manager"
+        ? {
+            allocations: await db.all(
+              `SELECT a.payment_id,a.demand_id,a.amount${db.communities ? "-a.refunded_amount" : ""} AS amount FROM allocations a JOIN payments p ON p.id=a.payment_id WHERE p.reversed_at IS NULL`,
+            ),
+          }
+        : {}),
       // Mess register rows waiting for the Admin to choose the student.
       ...(db.communities && user.role === "Admin"
         ? {

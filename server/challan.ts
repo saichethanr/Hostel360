@@ -62,12 +62,16 @@ export const admissionHeads = [
   category,
   heads: heads.map(([key, label]) => ({ key, label })),
 }));
-// Settings key for one head, e.g. fee_fresher_fund_caution.
+// Settings key for one head, per student type (course key). Diploma keeps
+// the original keys, e.g. fee_fresher_fund_caution; B.E. and PUC add their
+// key: fee_be_fresher_fund_caution.
 export const feeKey = (
   type: "fresher" | "existing",
   category: string,
   head: string,
-) => `fee_${type}_${category.toLowerCase()}_${head}`;
+  course = "diploma",
+) =>
+  `fee_${course === "diploma" ? "" : `${course}_`}${type}_${category.toLowerCase()}_${head}`;
 
 const ones = [
   "",

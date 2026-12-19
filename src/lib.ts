@@ -124,6 +124,8 @@ export type Workspace = {
   pending_leaves?: number;
   // Days the Admin declared the mess closed.
   holidays?: { id: number; date: string; name: string }[];
+  // Admin and Managers: which payment settled which due.
+  allocations?: { payment_id: number; demand_id: number; amount: number }[];
   // Admin only: mess register rows waiting for the Admin to pick the student.
   mess_unmatched?: MessUnmatched[];
   // Meal tokens open right now (staff only).

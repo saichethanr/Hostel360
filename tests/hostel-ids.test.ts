@@ -28,9 +28,15 @@ test("Hostel IDs follow HST + name letters + class + birth date and never repeat
   assert.equal(parseClass("V CS")?.year, 3);
   assert.equal(parseClass("V CS")?.semester, 5);
   assert.equal(parseClass("EC"), null);
-  assert.equal(parseClass("III BE")?.year, 2);
+  assert.equal(parseClass("III BE")?.year, 3);
+  // Diploma 1–3, B.E. 2–4, PUC 1–2; outside those years the class is unclear.
+  assert.equal(parseClass("I BE"), null);
+  assert.equal(parseClass("II PUC")?.course, "PUC");
+  assert.equal(parseClass("III PUC"), null);
+  assert.equal(parseClass("R I JD")?.year, 1);
   assert.equal(parseClass("I CA")?.idPart, "1CA");
-  assert.equal(parseClass("IV EC")?.idPart, "4EC");
+  // Old mess registers wrote Diploma semesters: IV is Year 2.
+  assert.equal(parseClass("IV EC")?.idPart, "2EC");
   assert.equal(parseClass("I PUC")?.course, "PUC");
   assert.equal(parseClass("STC"), null);
   assert.equal(parseClass("111 EC"), null);

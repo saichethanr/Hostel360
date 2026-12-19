@@ -43,6 +43,8 @@ import {
   X,
   AlertCircle,
   TriangleAlert,
+  Save,
+  Pencil,
   Table2,
   type LucideIcon,
   UserPlus,
@@ -85,10 +87,16 @@ import {
   RoomPicker,
   useFormChanged,
 } from "./operations";
+import { DcbReports } from "./reports";
 import { TokensPage, MealPricesSettings, PublicTokenPage } from "./tokens";
 import { AdmissionChallan, MessChallan } from "./challan";
 import { admissionHeads, payKind, payKinds } from "../server/challan";
-import { studentFlags, type FlagField } from "../server/hostelId";
+import {
+  courseOf,
+  courses,
+  studentFlags,
+  type FlagField,
+} from "../server/hostelId";
 import "./styles.css";
 import "./dark.css";
 
@@ -426,6 +434,7 @@ function App() {
   const [menu, setMenu] = useState(false);
   const [toast, setToast] = useState("");
   const [addStudent, setAddStudent] = useState(false);
+  const [editStudent, setEditStudent] = useState<Student | null>(null);
   const [collect, setCollect] = useState<number | null>(null);
   const [receipt, setReceipt] = useState<Receipt | null>(null);
   const [profile, setProfile] = useState<Student | null>(null);
@@ -591,6 +600,8 @@ function App() {
             ...(isAdmin ? ["Settings" as Page] : []),
             "My account",
           ];
+  // A student with dues is asked to pay their total balance.
+  const studentDue = isStudent ? sum(data.demands, (d) => d.balance) : 0;
   const flaggedCount = isAdmin
     ? data.students.filter((s) => Object.keys(studentFlags(s)).length).length +
       (data.mess_unmatched?.length || 0)
@@ -781,13 +792,23 @@ function App() {
                   Collect payment
                 </Button>
               )}
-              {!isStudent && page === "Students" && (
+              {isAdmin && page === "Students" && (
                 <Button icon={Plus} onClick={() => setAddStudent(true)}>
                   Add student
                 </Button>
               )}
             </div>
           </div>
+          {isStudent && studentDue > 0 && page !== "Fee demands" && (
+            <div className="notice due-prompt" role="status">
+              <Wallet size={16} />
+              <span>
+                You have <strong>{money(studentDue)}</strong> due in hostel
+                fees.
+              </span>
+              <Button onClick={() => navigate("Fee demands")}>Pay now</Button>
+            </div>
+          )}
           {page === "Leave" && <LeavePage data={data} onSaved={saved} />}
           {page === "Meal tokens" && <TokensPage data={data} onSaved={saved} />}
           {page === "Sponsorship" &&
@@ -883,6 +904,18 @@ function App() {
           }}
         />
       )}
+      {editStudent && (
+        <StudentForm
+          data={data}
+          today={data.today}
+          student={editStudent}
+          onClose={() => setEditStudent(null)}
+          onSaved={async () => {
+            setEditStudent(null);
+            await saved("Student details saved.");
+          }}
+        />
+      )}
       {collect !== null && (
         <PaymentForm
           data={data}
@@ -923,26 +956,17 @@ function App() {
             </div>
             <div className="detail-grid">
               {[
+                ["Student type", profile.course || "—"],
                 ["Admission type", profile.admission_type],
-                ["Contact", profile.phone || "Not recorded"],
-                // Details from the hostel admission register, when uploaded.
-                ...(profile.dob
-                  ? [
-                      ["Course", profile.course],
-                      ["Gender", profile.gender],
-                      ["Date of birth", dateName(profile.dob)],
-                      ["Disability", profile.disability || "—"],
-                      ["Religion & caste", profile.religion_caste || "—"],
-                      ["Group", profile.caste_group || "—"],
-                      ["Address", profile.address || "—"],
-                    ]
-                  : [
-                      ["Parent", profile.guardian],
-                      [
-                        "Parent phone",
-                        profile.guardian_phone || "Not recorded",
-                      ],
-                    ]),
+                ["Mobile", profile.phone || "Not recorded"],
+                ["Gender", profile.gender || "—"],
+                ["Date of birth", profile.dob ? dateName(profile.dob) : "—"],
+                ["Disability", profile.disability || "—"],
+                ["Religion & caste", profile.religion_caste || "—"],
+                ["Group", profile.caste_group || "—"],
+                ["Parent", profile.guardian || "—"],
+                ["Parent phone", profile.guardian_phone || "—"],
+                ["Address", profile.address || "—"],
                 ["Joined", dateName(profile.joined)],
               ].map(([key, value]) => (
                 <div key={key}>
@@ -968,6 +992,18 @@ function App() {
               <Button variant="secondary" onClick={() => setProfile(null)}>
                 Close profile
               </Button>
+              {isAdmin && (
+                <Button
+                  variant="secondary"
+                  icon={Pencil}
+                  onClick={() => {
+                    setEditStudent(profile);
+                    setProfile(null);
+                  }}
+                >
+                  Edit details
+                </Button>
+              )}
               {!isStudent && (
                 <Button
                   icon={Wallet}
@@ -2256,26 +2292,45 @@ function DemandRegister({
     </section>
   );
 }
+// Add a student, or (with `student`) edit one, using the hostel register's
+// details. Each type has its own years: Diploma 1–3, B.E. 2–4, PUC 1–2.
 function StudentForm({
   data,
   today,
+  student,
   onClose,
   onSaved,
 }: {
   data: Workspace;
   today: string;
+  student?: Student;
   onClose: () => void;
   onSaved: () => Promise<void>;
 }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [course, setCourse] = useState<string>(
+    courseOf(student?.course || "Diploma").name,
+  );
+  const range = courseOf(course);
+  const [year, setYear] = useState(student?.year || range.min);
+  const y = Number(today.slice(0, 4)) - (Number(today.slice(5, 7)) < 6 ? 1 : 0);
   const submit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setBusy(true);
     setError("");
     const form = Object.fromEntries(new FormData(e.currentTarget));
     try {
-      await api("/students", { ...form, year: Number(form.year) });
+      const body = {
+        ...form,
+        course,
+        year: Number(form.year),
+        charge_fees: form.charge_fees === "on",
+      };
+      await api(
+        student ? `/students/${student.id}/details` : "/students",
+        body,
+      );
       await onSaved();
     } catch (err) {
       setError(errorMessage(err));
@@ -2285,8 +2340,12 @@ function StudentForm({
   };
   return (
     <Modal
-      title="Make room for someone new"
-      subtitle="Add an official student record. A unique student code is created automatically."
+      title={student ? `Edit ${student.name}` : "Add a student"}
+      subtitle={
+        student
+          ? `${student.code} · the Hostel ID stays the same. Dues already issued do not change.`
+          : "The student gets a Hostel ID from their name, class and date of birth."
+      }
       onClose={onClose}
       wide
     >
@@ -2297,74 +2356,167 @@ function StudentForm({
               name="name"
               required
               maxLength={120}
-              placeholder="e.g. Aarav Sharma"
+              defaultValue={student?.name}
             />
           </Field>
-          <Field label="Department">
-            <select name="department">
-              {[
-                "Computer Science",
-                "Mechanical",
-                "Civil",
-                "Electronics",
-                "Other",
-              ].map((d) => (
-                <option key={d}>{d}</option>
-              ))}
-            </select>
-          </Field>
-          <Field label="Year of study">
-            <select name="year">
-              {[1, 2, 3, 4, 5, 6].map((y) => (
-                <option key={y} value={y}>
-                  Year {y}
+          <Field label="Student type">
+            <select
+              value={course}
+              onChange={(e) => {
+                const c = courseOf(e.target.value);
+                setCourse(c.name);
+                setYear(Math.min(Math.max(year, c.min), c.max));
+              }}
+            >
+              {courses.map((c) => (
+                <option key={c.key} value={c.name}>
+                  {c.name}
                 </option>
               ))}
             </select>
           </Field>
-          <RoomPicker data={data} />
-          <Field label="Phone number">
+          {course === "Diploma" && (
+            <Field label="Department">
+              <input
+                name="department"
+                required
+                maxLength={4}
+                placeholder="e.g. EC, CS, EV"
+                defaultValue={
+                  student?.course === "Diploma" ? student.department : ""
+                }
+              />
+            </Field>
+          )}
+          <Field label="Year">
+            <select
+              name="year"
+              value={year}
+              onChange={(e) => setYear(Number(e.target.value))}
+            >
+              {Array.from(
+                { length: range.max - range.min + 1 },
+                (_, i) => range.min + i,
+              ).map((n) => (
+                <option key={n} value={n}>
+                  Year {n}
+                </option>
+              ))}
+            </select>
+          </Field>
+          <Field label="Gender">
+            <select name="gender" required defaultValue={student?.gender || ""}>
+              <option value="" disabled>
+                Choose…
+              </option>
+              <option>Female</option>
+              <option>Male</option>
+            </select>
+          </Field>
+          <Field label="Date of birth">
+            <input
+              name="dob"
+              type="date"
+              max={today}
+              defaultValue={student?.dob}
+            />
+          </Field>
+          <Field label="Disability">
+            <input
+              name="disability"
+              maxLength={40}
+              placeholder="e.g. HI, OH, VI"
+              defaultValue={student?.disability}
+            />
+          </Field>
+          <Field label="Religion & caste">
+            <input
+              name="religion_caste"
+              maxLength={120}
+              defaultValue={student?.religion_caste}
+            />
+          </Field>
+          <Field label="Group">
+            <input
+              name="caste_group"
+              maxLength={20}
+              placeholder="e.g. GM, 2A, SC"
+              defaultValue={student?.caste_group}
+            />
+          </Field>
+          <Field label="Mobile number">
             <input
               name="phone"
               type="tel"
-              required
-              placeholder="10-digit mobile number"
+              inputMode="numeric"
+              placeholder="10-digit mobile"
               maxLength={15}
+              defaultValue={student?.phone}
             />
           </Field>
           <Field label="Parent name">
-            <input name="guardian" required maxLength={120} />
+            <input
+              name="guardian"
+              maxLength={120}
+              defaultValue={student?.guardian}
+            />
           </Field>
           <Field label="Parent phone">
             <input
               name="guardian_phone"
               type="tel"
-              required
-              placeholder="10-digit mobile number"
+              inputMode="numeric"
               maxLength={15}
+              defaultValue={student?.guardian_phone}
             />
           </Field>
           <Field label="Admission type">
-            <select name="admission_type">
+            <select
+              name="admission_type"
+              defaultValue={student?.admission_type || "Fresher"}
+            >
               <option>Fresher</option>
               <option>Existing</option>
             </select>
           </Field>
-          <Field label="Joining date">
-            <input
-              name="joined"
-              type="date"
-              required
-              max={today}
-              defaultValue={today}
+          {!student && (
+            <>
+              <RoomPicker data={data} />
+              <Field label="Joining date">
+                <input
+                  name="joined"
+                  type="date"
+                  required
+                  max={today}
+                  defaultValue={today}
+                />
+              </Field>
+              <Field label="Academic year">
+                <input
+                  name="academic_year"
+                  required
+                  pattern="20[0-9]{2}-20[0-9]{2}"
+                  defaultValue={`${y}-${y + 1}`}
+                />
+              </Field>
+            </>
+          )}
+          <label className="field full">
+            <span>Address</span>
+            <textarea
+              name="address"
+              rows={2}
+              maxLength={1000}
+              defaultValue={student?.address}
             />
-          </Field>
+          </label>
         </div>
-        <div className="notice">
-          <ShieldCheck size={16} /> This creates a student record only. Use
-          Operations → Admission fees to preview and finalize applicable
-          charges.
-        </div>
+        {!student && (
+          <label className="confirm-check">
+            <input type="checkbox" name="charge_fees" defaultChecked />
+            Add this year’s {course} admission fees to their dues
+          </label>
+        )}
         {error && (
           <div className="notice danger" role="alert">
             {error}
@@ -2374,8 +2526,8 @@ function StudentForm({
           <Button type="button" variant="secondary" onClick={onClose}>
             Cancel
           </Button>
-          <Button type="submit" icon={Plus} disabled={busy}>
-            {busy ? "Adding…" : "Add student"}
+          <Button type="submit" icon={student ? Save : Plus} disabled={busy}>
+            {busy ? "Saving…" : student ? "Save details" : "Add student"}
           </Button>
         </div>
       </form>
@@ -3798,7 +3950,7 @@ function ReceiptModal({
 }
 
 function Reports({ data }: { data: Workspace }) {
-  const [tab, setTab] = useState("Financial overview");
+  const [tab, setTab] = useState("DCB reports");
   const exportOutstanding = () =>
     downloadCsv(
       "jss-pda-outstanding.csv",
@@ -3826,7 +3978,7 @@ function Reports({ data }: { data: Workspace }) {
   return (
     <>
       <div className="tabs page-tabs">
-        {["Financial overview", "Audit trail"].map((t) => (
+        {["DCB reports", "Financial overview", "Audit trail"].map((t) => (
           <button
             key={t}
             className={tab === t ? "active" : ""}
@@ -3836,7 +3988,9 @@ function Reports({ data }: { data: Workspace }) {
           </button>
         ))}
       </div>
-      {tab === "Financial overview" ? (
+      {tab === "DCB reports" ? (
+        <DcbReports data={data} />
+      ) : tab === "Financial overview" ? (
         <>
           <div className="three-metrics">
             <Metric

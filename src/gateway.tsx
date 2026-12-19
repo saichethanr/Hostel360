@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
-import { payKind, payKinds } from "../server/challan";
+import { payKind } from "../server/challan";
 import { CreditCard, ShieldCheck } from "lucide-react";
-import { api, money, type Workspace } from "./lib";
+import { api, money, monthName, type Workspace } from "./lib";
 
 type Order = {
   id: string;
@@ -95,7 +95,6 @@ export function OnlinePayments({
   const [student, setStudent] = useState(
     data.user.student_id || data.students[0]?.id || 0,
   );
-  const [category, setCategory] = useState("Mess");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -116,23 +115,42 @@ export function OnlinePayments({
       cancelled = true;
     };
   }, [data, student]);
-  const outstanding = data.demands
-    .filter(
-      (d) =>
-        d.student_id === student &&
-        payKind(d.category) === category &&
-        d.balance > 0,
-    )
-    .reduce((sum, d) => sum + d.balance, 0);
+  // A student pays their whole balance in one go: older admission fees
+  // first, then mess from the oldest month. Mess and admission money go to
+  // different bank accounts, so each part is its own Razorpay payment.
+  const open = data.demands
+    .filter((d) => d.student_id === student && d.balance > 0)
+    .sort((a, b) => a.period.localeCompare(b.period) || a.id - b.id);
+  const due = (kind: string) =>
+    open
+      .filter((d) => payKind(d.category) === kind)
+      .reduce((sum, d) => sum + d.balance, 0);
+  const admissionDue = due("Admission"),
+    messDue = due("Mess");
+  const outstanding = admissionDue + messDue;
+  // Where the balance comes from: admission by academic year, mess by month.
+  const breakdown = (kind: string) => [
+    ...open
+      .filter((d) => payKind(d.category) === kind)
+      .reduce((m, d) => {
+        const label = /previous/i.test(d.description)
+          ? "Previous year balance"
+          : kind === "Admission"
+            ? `Academic year ${d.period}`
+            : monthName(d.period);
+        m.set(label, (m.get(label) || 0) + d.balance);
+        return m;
+      }, new Map<string, number>()),
+  ];
   const isStudent = data.user.role === "Student";
   const credit = (data.credits || [])
-    .filter((c) => c.student_id === student && payKind(c.category) === category)
+    .filter((c) => c.student_id === student)
     .reduce((sum, c) => sum + c.credit, 0);
-  // Students may pay less (the rest stays due) or more (kept as credit).
+  // Students may pay less (the rest stays due) or more (kept as advance).
   const [amount, setAmount] = useState("");
   useEffect(
     () => setAmount(outstanding ? String(outstanding / 100) : ""),
-    [category, outstanding],
+    [outstanding],
   );
   const paise = Math.round(Number(amount) * 100);
   const orders = gateway?.orders.filter((o) => o.student_id === student) || [];
@@ -140,9 +158,16 @@ export function OnlinePayments({
   const pending = orders.some((o) =>
     ["open", "creating", "authorized", "review"].includes(o.status),
   );
-  const authorized = orders.some(
-    (o) => payKind(o.category) === category && o.status === "authorized",
-  );
+  const authorized = orders.some((o) => o.status === "authorized");
+  // How this payment is split: admission dues first, the rest to mess. Any
+  // extra is kept as advance (with mess when mess is due).
+  const admissionPart =
+    messDue > 0 ? Math.min(paise, admissionDue) : Math.max(paise, 0);
+  const messPart = messDue > 0 ? Math.max(paise - admissionPart, 0) : 0;
+  const parts = [
+    { kind: "Admission", amount: admissionDue > 0 ? admissionPart : 0 },
+    { kind: "Mess", amount: messPart },
+  ].filter((p) => p.amount >= 100);
   useEffect(() => {
     if (!pending || busy || reconciling || orders.length > 50) return;
     let cancelled = false,
@@ -247,15 +272,17 @@ export function OnlinePayments({
       setBusy(false);
     }
   };
-  const pay = async () => {
+  const pay = async (queue = parts) => {
+    const [part, ...rest] = queue;
+    if (!part) return;
     setBusy(true);
     setError("");
     setMessage("");
     try {
       await loadCheckout();
       const order = await api<Order>("/gateway/orders", {
-        category,
-        amount: paise,
+        category: part.kind,
+        amount: part.amount,
         request_key: crypto.randomUUID(),
       });
       await reload();
@@ -271,7 +298,7 @@ export function OnlinePayments({
         amount: order.amount,
         currency: "INR",
         name: data.community?.name || data.settings.hostel_name,
-        description: `${order.category} fees`,
+        description: `${order.category} fees${rest.length ? " (1 of 2)" : ""}`,
         prefill: {
           name: profile?.name,
           contact: profile?.phone,
@@ -289,9 +316,19 @@ export function OnlinePayments({
         handler: async (result: CheckoutResult) => {
           setBusy(true);
           try {
-            await settled(
-              await api<Order>(`/gateway/orders/${order.id}/confirm`, result),
+            const done = await api<Order>(
+              `/gateway/orders/${order.id}/confirm`,
+              result,
             );
+            await settled(done);
+            // The mess part opens next, for the Mess account.
+            if (done.status === "paid" && rest.length) {
+              setMessage(
+                `${part.kind} payment recorded. Now pay ${money(rest[0].amount)} for ${rest[0].kind}.`,
+              );
+              await pay(rest);
+              return;
+            }
           } catch (e) {
             setError(
               `${(e as Error).message} If money was deducted, do not pay again; use Check status.`,
@@ -395,28 +432,12 @@ export function OnlinePayments({
             )}
             {isStudent && (
               <>
-                <label className="field">
-                  <span>Fee</span>
-                  <select
-                    aria-label="Online payment category"
-                    disabled={busy}
-                    value={category}
-                    onChange={(e) => {
-                      setCategory(e.target.value);
-                      setMessage("");
-                    }}
-                  >
-                    {payKinds.map((c) => (
-                      <option key={c}>{c}</option>
-                    ))}
-                  </select>
-                </label>
                 <div>
-                  <small>Outstanding {category} fees</small>
+                  <small>Total balance due</small>
                   <strong className="online-total">{money(outstanding)}</strong>
                   {credit > 0 && (
                     <small className="online-credit">
-                      {money(credit)} credit kept for your next dues
+                      {money(credit)} advance kept for your next dues
                     </small>
                   )}
                 </div>
@@ -440,11 +461,12 @@ export function OnlinePayments({
                     !gateway.enabled ||
                     !student ||
                     outstanding <= 0 ||
+                    !parts.length ||
                     !(paise >= 100 && paise <= 50_000_000) ||
                     review ||
                     authorized
                   }
-                  onClick={pay}
+                  onClick={() => void pay()}
                 >
                   {busy
                     ? "Processing…"
@@ -459,21 +481,50 @@ export function OnlinePayments({
               </>
             )}
           </div>
-          {isStudent &&
-            outstanding > 0 &&
-            paise >= 100 &&
-            paise !== outstanding && (
-              <p className="notice" role="status">
-                {paise < outstanding
-                  ? `${money(outstanding - paise)} will stay due in ${category}.`
-                  : `${money(paise - outstanding)} extra will be kept as credit and used for your next ${category} dues.`}
-              </p>
-            )}
+          {isStudent && outstanding > 0 && (
+            <details className="balance-breakdown">
+              <summary>
+                How your balance of {money(outstanding)} adds up
+              </summary>
+              {[
+                ["Admission fees", admissionDue, breakdown("Admission")],
+                ["Mess bills", messDue, breakdown("Mess")],
+              ]
+                .filter(([, total]) => (total as number) > 0)
+                .map(([title, total, lines]) => (
+                  <div key={title as string} className="breakdown-group">
+                    <strong className="fee-line">
+                      <span>{title as string}</span>
+                      <span>{money(total as number)}</span>
+                    </strong>
+                    {(lines as [string, number][]).map(([label, value]) => (
+                      <div className="fee-line" key={label}>
+                        <span>{label}</span>
+                        <span>{money(value)}</span>
+                      </div>
+                    ))}
+                  </div>
+                ))}
+            </details>
+          )}
+          {isStudent && outstanding > 0 && paise >= 100 && (
+            <p className="notice" role="status">
+              {parts.length > 1
+                ? `This is paid in two steps because the money goes to two bank accounts: ${money(parts[0].amount)} for admission fees, then ${money(parts[1].amount)} for mess bills.`
+                : `This pays ${parts[0]?.kind === "Admission" ? "admission fees" : "mess bills"}.`}{" "}
+              {paise < outstanding
+                ? `${money(outstanding - paise)} will stay due.`
+                : paise > outstanding
+                  ? `${money(paise - outstanding)} extra is kept as advance for your next dues.`
+                  : "Your balance will be cleared."}{" "}
+              Older admission fees are cleared first, then mess bills from the
+              oldest month.
+            </p>
+          )}
           {isStudent && (
             <p className="online-hint">
               <ShieldCheck size={15} /> Card details and UPI approval are
-              handled by Razorpay. Admission fees are paid together, oldest
-              first, on one receipt.
+              handled by Razorpay. Each payment gets its own receipt.
             </p>
           )}
           {review && (
